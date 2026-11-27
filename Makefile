@@ -8,9 +8,11 @@
 #                                   # driver you already have (build-vk/bin/{anystrata-gguf-vk,anystrata})
 #   make build                      # the CUDA engine, opt-in: needs a CUDA 12.x toolkit
 #                                   # (build/bin/{anystrata-pack,anystrata-gguf,anystrata-gguf-dsv41,libstrata_kq.so,anystrata})
+#   make inkling                    # the Inkling 2 Mini engine: CUDA on Linux x86-64, Metal on Apple Silicon
 #   make test                       # the front end against a fake engine; no GPU needed
 #
 BUILD_DIR  ?= build
+BUILD_IK2  ?= OFF
 # A bare `make` builds the Vulkan engine (docs/VULKAN.md); CUDA stays one command away (make build).
 .DEFAULT_GOAL := vulkan
 # CUDA archs: GTX 10 (61), RTX 20 / GTX 16 (75), RTX 30 (86), RTX 40 (89).  Any arch below 75 turns on upstream's
@@ -19,8 +21,9 @@ BUILD_DIR  ?= build
 CUDA_ARCHS ?= 61;75;86;89
 # nvcc: on PATH, else the toolkit's usual place (RunPod images and distro packages differ).  NVCC=/path overrides.
 NVCC ?= $(or $(shell command -v nvcc 2>/dev/null),$(wildcard /usr/local/cuda/bin/nvcc))
+CUDA_GOALS = build configure $(if $(filter-out Darwin,$(shell uname -s)),inkling)
 ifeq ($(NVCC),)
-  ifneq ($(filter build configure,$(MAKECMDGOALS)),)
+  ifneq ($(filter $(CUDA_GOALS),$(MAKECMDGOALS)),)
     $(error nvcc not found on PATH or in /usr/local/cuda/bin; install a CUDA 12.x toolkit or set NVCC=/path/to/nvcc)
   endif
 endif
@@ -63,7 +66,20 @@ configure:
 	      -DSTRATA_MMQ_KQUANTS=ON -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_BUILD_DSV41=ON -DSTRATA_BUILD_TESTS=OFF \
 	      "-DCMAKE_CUDA_ARCHITECTURES=$(CUDA_ARCHS)" $(SM60_FLAG) $(PORTABLE_FLAG) $(COMPILER_FLAGS) -DCMAKE_CUDA_COMPILER=$(NVCC) \
 	      -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=$(abspath $(BUILD_DIR))/bin \
-	      -DCMAKE_LIBRARY_OUTPUT_DIRECTORY=$(abspath $(BUILD_DIR))/bin $(CMAKE_EXTRA)
+	      -DCMAKE_LIBRARY_OUTPUT_DIRECTORY=$(abspath $(BUILD_DIR))/bin -DSTRATA_BUILD_IK2=$(BUILD_IK2) $(CMAKE_EXTRA)
+
+# Inkling 2 Mini, on Linux x86-64 with an Ampere or newer GPU.
+.PHONY: inkling
+ifeq ($(shell uname -s),Darwin)
+inkling:
+	cmake -S . -B $(BUILD_DIR)-frontend -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_BUILD_TESTS=OFF \
+	      -DSTRATA_BUILD_IK2=ON -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=$(abspath $(BUILD_DIR))-frontend/bin $(CMAKE_EXTRA)
+	cmake --build $(BUILD_DIR)-frontend -j $(JOBS) --target strata-inkling anystrata
+else
+inkling: BUILD_IK2 = ON
+inkling: configure
+	cmake --build $(BUILD_DIR) -j $(JOBS) --target strata-ik2 anystrata
+endif
 
 build: configure
 	cmake --build $(BUILD_DIR) -j $(JOBS) --target $(TARGETS)
@@ -91,11 +107,29 @@ frontend:
 # backpressure, child exit, ERR) and the HTTP surface a coding agent touches (frontend/tests/e2e.sh).  Needs python3
 # and curl; no GPU and no model.  Runs in the CUDA-free build directory, so it works on the build box and on a laptop.
 test: frontend
-	cmake --build $(BUILD_DIR)-frontend -j $(JOBS) --target engine_test literals_test picture_cache_test
+	cmake --build $(BUILD_DIR)-frontend -j $(JOBS) --target engine_test literals_test picture_cache_test hy4_sampling_test
 	$(BUILD_DIR)-frontend/bin/engine_test frontend/tests/fake-engine.py
+	$(BUILD_DIR)-frontend/bin/hy4_sampling_test
 	$(BUILD_DIR)-frontend/bin/literals_test
 	$(BUILD_DIR)-frontend/bin/picture_cache_test
 	frontend/tests/e2e.sh $(BUILD_DIR)-frontend/bin/anystrata
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+# Native Hy4 runner plus the existing HTTP front end. Hy4 CUDA kernels need sm_70+.
+HY4_DIR = $(BUILD_DIR)-hy4
+HY4_CUDA_ARCHS = $(shell echo '$(CUDA_ARCHS)' | tr ';' '\n' | awk 'int($$0) >= 70' | paste -sd ';' -)
+.PHONY: hy4 hy4-engine
+hy4: frontend hy4-engine
+
+hy4-engine:
+ifeq ($(shell uname -s),Darwin)
+	cmake -S src/hy4flash -B $(HY4_DIR) -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=$(abspath $(HY4_DIR))/bin
+else
+	@test -n "$(NVCC)" || { echo "Hy4 needs nvcc on Linux (set NVCC=/path/to/nvcc)"; exit 1; }
+	@test -n "$(HY4_CUDA_ARCHS)" || { echo "Hy4 requires CUDA_ARCHS of 70 or newer"; exit 1; }
+	cmake -S src/hy4flash -B $(HY4_DIR) -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY=$(abspath $(HY4_DIR))/bin \
+	      $(COMPILER_FLAGS) -DCMAKE_CUDA_COMPILER=$(NVCC) "-DCMAKE_CUDA_ARCHITECTURES=$(HY4_CUDA_ARCHS)"
+endif
+	cmake --build $(HY4_DIR) -j $(JOBS) --target strata-hy4

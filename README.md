@@ -167,10 +167,46 @@ make test
 make build CUDA_ARCHS=89                                        # 6m40 on 16 cores, 557 MB, 0 warnings
 ```
 
+## Box setup — CliffsNotes
+
+Guest, both cards:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends git cmake build-essential gcc-13 nvidia-cuda-toolkit linux-headers-amd64
+python3 -m venv ~/venv-strata && ~/venv-strata/bin/pip install -r tools/requirements.txt   # offline pack tools only
+nvcc --version | tail -1                                        # CUDA 12.4.131
+g++-13 --version | head -1                                      # template default is 14.2; nvcc 12.4 accepts <= 13 (#1645)
+cmake --version | head -1                                       # 3.31.6, needs >= 3.24
+python3 --version; curl --version | head -1                     # make test needs both
+nvidia-smi --query-gpu=driver_version --format=csv,noheader     # 550.163.01
+ls /lib/modules/$(uname -r)/updates/dkms/ | head -1             # DKMS module must exist for the running kernel
+sudo apt-get install -y --no-install-recommends linux-headers-amd64   # before the first reboot after an apt kernel upgrade
+df -h /                                                         # toolkit costs ~8 GB
+```
+
+Pascal — GTX 1080 Ti, compute 6.1:
+
+```bash
+nvcc --list-gpu-arch | grep -q compute_61                       # CUDA 13 has no sm_61; stay on 12.4
+nvidia-smi --query-gpu=driver_version --format=csv,noheader     # 550 is below CUDA 13's requirement (>= 580)
+git clone https://github.com/robertkarl/UnbiasedStrata && cd UnbiasedStrata
+JOBS=4 make test                                                # no GPU, no model
+JOBS=4 make build CUDA_ARCHS=61                                 # -DSTRATA_EXPERIMENTAL_SM60=ON, -ccbin /usr/bin/g++-13; 15 min, 398 MB, 53 warnings
+```
+
+Ada — RTX 4090, compute 8.9:
+
+```bash
+git clone https://github.com/robertkarl/UnbiasedStrata && cd UnbiasedStrata
+make test
+make build CUDA_ARCHS=89                                        # 6m40 on 16 cores, 557 MB, 0 warnings
+```
+
 ## Run
 
 ```
-anystrata --engine <anystrata-pack|anystrata-gguf|anystrata-gguf-dsv41|path> -m <model.gguf> [llama-server options] -- <engine options>
+anystrata --engine <anystrata-pack|anystrata-gguf|anystrata-gguf-dsv41|anystrata-gguf-ik2|anystrata-gguf-inkling|path> -m <model> [llama-server options] -- <engine options>
 ```
 
 `-m` names the GGUF the vocabulary and chat template are read from; no tensors are loaded from it by the front end.
@@ -221,6 +257,17 @@ build/bin/anystrata --engine build/bin/anystrata-gguf \
 ```
 
 Hybrid models (some experts cached, some computed on the CPU) take the streaming knobs after the `--`:
+
+With pictures, add `--mmproj /models/mmproj-F16.gguf` (the projector from the same `-MTP` repository) and
+`--threads N` for the encoder before the `--`. The front end checks the projector's width against the model's at
+start, encodes each picture with llama.cpp's mtmd and hands the rows to the engine over upstream's `GENI`
+protocol. A picture is at most 300 rows by default (upstream's installer's CPU setting; `--image-max-tokens`
+changes it), which read a 1920x1080 dashboard correctly in 15 s of encoding on a Ryzen 7 1700.
+Flash-Next through `anystrata-pack` takes the same `--mmproj` (its own BF16 projector) and also needs `--vision` after the
+`--`, or the engine refuses the rows ("this engine was started without --vision"); checked on the 4090, 2026-10-20.
+
+**Qwen3.8-Flash-Next GSQ-RCO IQ3_XXS** (`anystrata-pack`; the two GGUF shards, the pack directory made from shard 1, the MTP
+draft directory). On the 24 GB card:
 
 ```
     --stage-rows N         from N tokens a call copies the experts outside the cache to the card
@@ -392,7 +439,47 @@ build/bin/anystrata --engine build/bin/anystrata-pack \
 ```
 
 
-**DeepSeek-V4.1-Flash-1017, ISTA-DASLab IQ2_XXS** (`anystrata-gguf-dsv41`, Strata v0.2.4's third engine; the four shards,
+**Tencent Hy4-Flash** uses Strata’s native SQ checkpoints and the shared Engram shard.
+Build the CUDA or Apple Silicon Metal runner with `make hy4`. The front end reads the vocabulary
+and chat template from the text checkpoint. [Build, serving and oracle comparison](docs/HY4.md).
+
+**Inkling 2 Mini** runs with Project Maya’s CUDA engine on Linux x86-64 (Ampere or newer) and Strata’s native Metal engine on Apple Silicon.
+
+On a Mac, put the SQ pack and its matching `tokenizer.json` in the same directory. The pack contains the chat template. The Metal engine can use the pack’s built-in DSpark drafter.
+
+```bash
+make inkling
+PACK=/models/Inkling-2-Mini-SQ-20.strata
+build-frontend/bin/anystrata --engine anystrata-gguf-inkling -m "$PACK" --alias inkling-2-mini --port 8080 \
+  -- --native "$PACK" --max-context 32768 --parallel 1 --draft auto
+```
+
+[Inkling SQ packs and tokenizer](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata/tree/04996a1e2c45009b6a04f2af126cb6bdb2ba3587)
+
+For an RTX 3090 or 3090 Ti (24 GB), build for compute capability 8.6 and point both processes at the same Unsloth GGUF.
+
+```bash
+make inkling CUDA_ARCHS=86
+MODEL=/models/Inkling-2-Mini-UD-Q4_K_XL.gguf
+IK2_KV=fp8 IK2_GATE_BF16=1 IK2_GATE_TILE=64 IK2_Q8_UNROLL=1 IK2_BATCH_PREFILL=1 \
+  build/bin/anystrata --engine anystrata-gguf-ik2 -m "$MODEL" --alias inkling-2-mini --port 8080 \
+  -- --model "$MODEL" --max-context 32768
+```
+
+For image input, add `--mmproj /models/mmproj-BF16.gguf` before the `--` separator and send an
+OpenAI `image_url` content part alongside the text in `/v1/chat/completions`. The front end encodes images on the CPU by default. On Apple Silicon, add `--mmproj-gpu` to encode them on Metal.
+Set `"reasoning_effort":"none"` for a direct answer or choose a level
+such as `"medium"` to receive `reasoning_content`. Streaming and function calls use the same endpoint.
+For CUDA speculative decoding, append `--draft /models/mtp.safetensors` after the engine options, using the drafter
+from Thinking Machines' Inkling-2-Mini checkpoint.
+To check tokenization, streamed responses, and tool-call round trips on a machine without CUDA, run
+`make frontend` and `python3 frontend/tests/inkling_chat.py build-frontend/bin/anystrata "$MODEL"`. Add the projector path as the last argument to test image input.
+Inkling sampling supports temperature, top-p, min-p and a seed. Top-k defaults to the server setting. A value of zero uses the full candidate buffer (1,000 on CUDA and 128 on Metal). The HTTP API rejects logit bias and ignore-EOS on both backends. Repetition, frequency and presence penalties are available on Metal.
+
+[A6000 and Debra correctness and performance measurements](bench/inkling/README.md) ·
+[Engine source and model configuration](https://github.com/alesha-pro/maya-inkling-mini/blob/e819852f822479af783638a467bfdfe2ed6882ec/docs/INKLING2-MINI.md)
+
+**DeepSeek-V4.1-Flash-1017, ISTA-DASLab IQ2_XXS** (`strata-dsv41`, Strata v0.2.4's third engine; the four shards,
 the shared Engram file, Unsloth's DSpark drafter and a pack directory made from them): [docs/DEEPSEEK41.md](docs/DEEPSEEK41.md).
 
 ```

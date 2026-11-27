@@ -8,6 +8,11 @@
 // defaults, --reasoning-format/--chat-template-kwargs/--jinja the chat handling. Options after `--` go to the engine
 // as they are; `--serve` is added. The engine's READY line gives the context size.
 
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#include <filesystem>
+#endif
+
 #include "strata_context.hpp"
 
 #include "arg.h"
@@ -42,29 +47,25 @@
 
 namespace {
 
-std::function<void(int)> shutdown_handler;
-std::atomic_flag is_terminating = ATOMIC_FLAG_INIT;
+std::atomic<bool> shutdown_requested{false};
+static_assert(std::atomic<bool>::is_always_lock_free);
 
-void signal_handler(int signal) {
-    if (is_terminating.test_and_set()) {
-        std::fprintf(stderr, "Received second interrupt, terminating immediately.\n");
-        std::exit(1);
-    }
-    if (shutdown_handler) {
-        shutdown_handler(signal);
+void signal_handler(int) {
+    if (shutdown_requested.exchange(true)) {
+        std::_Exit(1);
     }
 }
 
 void usage() {
     std::fprintf(stderr,
-        "usage: anystrata --engine <anystrata-pack|anystrata-gguf|path> -m <model.gguf> [llama-server options] -- <engine options>\n"
+        "usage: anystrata --engine <anystrata-pack|anystrata-gguf|anystrata-gguf-hy4|anystrata-gguf-ik2|anystrata-gguf-inkling|path> -m <model> [llama-server options] -- <engine options>\n"
         "\n"
         "  --engine PATH          the engine binary; a bare name is looked up beside this program\n"
-        "  -m, --model FILE       the GGUF the vocabulary and chat template are read from (no tensors are loaded)\n"
+        "  -m, --model FILE       vocabulary and chat template from a GGUF or a Hy4 or Inkling .strata text checkpoint\n"
         "  --host, --port, --api-key, --threads-http, --temp, --top-k, --top-p, --min-p, --reasoning-format,\n"
         "  --chat-template-kwargs, --alias ...   llama-server options (see llama-server --help)\n"
         "  --mmproj FILE          the model's vision projector: image_url parts are encoded in this process and\n"
-        "                         handed to the engine (Qwen family); on the CPU (--threads N) unless --mmproj-gpu\n"
+        "                         handed to the engine (Qwen or Inkling); on the CPU (--threads N) unless --mmproj-gpu\n"
         "  --mmproj-gpu           encode on the card: about 1 GB of VRAM plus work buffers, taken before the engine\n"
         "                         sizes its expert cache only if the encoder loads first; for cards with room\n"
         "  --picture-cache N      keep the encoded rows of the last N pictures (default 64, up to 1 GiB) so a chat\n"
@@ -104,6 +105,13 @@ bool is_bare_name(const std::string & p) {
 }
 #else
 std::string self_dir() {
+#ifdef __APPLE__
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::vector<char> path(size);
+    if (_NSGetExecutablePath(path.data(), &size) != 0) return ".";
+    return std::filesystem::canonical(path.data()).parent_path().string();
+#else
     char buf[4096];
     const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof buf - 1);
     if (n <= 0) {
@@ -113,6 +121,7 @@ std::string self_dir() {
     std::string p(buf);
     const size_t slash = p.find_last_of('/');
     return slash == std::string::npos ? "." : p.substr(0, slash);
+#endif
 }
 
 bool file_exists(const std::string & p) {
@@ -199,7 +208,7 @@ int main(int argc, char ** argv) {
     // encoder runs on the CPU unless --mmproj-gpu asks for the card (upstream PolyStrata's choice as well)
     params.mmproj_use_gpu = mmproj_gpu;
     if (params.model.path.empty()) {
-        std::fprintf(stderr, "anystrata: -m <model.gguf> is required (the vocabulary and chat template come from it)\n");
+        std::fprintf(stderr, "anystrata: -m <model> is required (the vocabulary and chat template come from it)\n");
         return 2;
     }
     auto model_name = params.model.get_name();
@@ -232,6 +241,10 @@ int main(int argc, char ** argv) {
         SRV_INF("%s", "cleaning up before exit...\n");
         server_stream_session_manager_stop();
         ctx_http.stop();
+        ctx_server.stop_loop();
+        if (ctx_http.thread.joinable()) {
+            ctx_http.thread.join();
+        }
         ctx_server.terminate();
         llama_backend_free();
     };
@@ -245,17 +258,11 @@ int main(int argc, char ** argv) {
     if (!ctx_server.load(params, err)) {
         SRV_ERR("%s\n", err.c_str());
         clean_up();
-        if (ctx_http.thread.joinable()) {
-            ctx_http.thread.join();
-        }
         return 1;
     }
     ctx_http.is_ready.store(true);
     SRV_INF("listening on %s, context %lld tokens\n", ctx_http.listening_address.c_str(), ctx_server.n_ctx());
 
-    shutdown_handler = [&](int) {
-        ctx_server.terminate();
-    };
 #ifdef _WIN32
     // llama-server's spelling: the console's Ctrl+C / Ctrl+Break / close arrive on a handler thread
     SetConsoleCtrlHandler([](DWORD ctrl_type) -> BOOL {
@@ -281,23 +288,22 @@ int main(int argc, char ** argv) {
     std::thread supervisor([&]() {
         std::string why;
         while (!stop_supervisor) {
-            if (ctx_server.engine_exited(why)) {
+            if (shutdown_requested.load()) {
+                ctx_server.stop_loop();
+            } else if (ctx_server.engine_exited(why)) {
                 SRV_ERR("%s; shutting down so the service manager can restart\n", why.c_str());
                 engine_died = true;
-                ctx_server.terminate();
-                return;
+                shutdown_requested = true;
+                ctx_server.stop_loop();
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     });
 
-    ctx_server.start_loop(); // blocks until terminate()
+    ctx_server.start_loop(); // blocks until stop_loop()
 
     stop_supervisor = true;
     supervisor.join();
     clean_up();
-    if (ctx_http.thread.joinable()) {
-        ctx_http.thread.join();
-    }
     return engine_died ? 1 : 0;
 }
