@@ -1039,3 +1039,45 @@ target_link_libraries(anystrata-pack-vk PRIVATE
   strata_vk_pack_stubs                          # pack rosters before the global stubs
   strata_vk_compat strata_vk_stubs              # global stubs last: the link tail
   Threads::Threads)
+
+# ---- Phase 7.4 (first rung): anystrata-gguf-ik2-vk — Inkling 2 Mini's link shape on Vulkan ----
+# upstream merge 9f75192 brought Maya's standalone CUDA engine (src/ik2: 103 __global__ of its
+# own, its own GGUF reader, pool/eviction, cublas users and graph captures — it links NO
+# strata_kernels, so the poly/pack rosters cover none of it; CMake guards it CUDA-or-Metal-only).
+# The Task-1.4 recipe again, one seam deeper: the .cu files are NOT compiled; the vk copies are
+# GENERATED from them (vulkan/tools/migrate_ik2.py: host tree verbatim, the 14 TU-internal
+# __global__ bodies -> named traps with exact signatures, <<<launches>>> -> trap calls), and the
+# cross-TU contract (ik2_kernels.cuh + ik2_draft.hpp, 109 launchers) is trapped by name by
+# vulkan/tools/gen_ik2_stubs.py. The pure-host decodes the load path queries before any kernel
+# (block_values / block_bytes / decode_host) are transcribed verbatim (vulkan/src/ik2/host_decode.cpp)
+# instead of trapped: trapping them would abort a load CUDA completes. ik2_cpu.cpp /
+# ik2_cpu_deep.cpp compile with the root build's exact ISA flags (the IK2_HOST_AVX2 shape).
+# The bar for this rung is the pack's: the binary LINKS and halts at the first DEMANDED kernel,
+# named. The traps are the roster; the halt point advancing is the progress.
+add_library(strata_vk_ik2_stubs STATIC
+  src/ik2/stubs_gen.cpp src/ik2/host_decode.cpp)
+target_include_directories(strata_vk_ik2_stubs PUBLIC
+  ${STRATA_ROOT}/include ${STRATA_ROOT}/src/ik2 ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/vulkan_compat)
+target_link_libraries(strata_vk_ik2_stubs PUBLIC strata_vk_runtime)
+
+add_executable(anystrata-gguf-ik2-vk
+  src/ik2/main_vk.cpp
+  src/ik2/draft_vk.cpp
+  ${STRATA_ROOT}/src/ik2/ik2_cpu.cpp)
+target_include_directories(anystrata-gguf-ik2-vk PRIVATE
+  ${STRATA_ROOT}/include ${STRATA_ROOT}/src/ik2 ${STRATA_VK_GGML_DIR}/include)
+find_package(OpenMP QUIET COMPONENTS CXX)
+if(OpenMP_CXX_FOUND)
+  target_sources(anystrata-gguf-ik2-vk PRIVATE ${STRATA_ROOT}/src/ik2/ik2_cpu_deep.cpp)
+  set_source_files_properties(${STRATA_ROOT}/src/ik2/ik2_cpu_deep.cpp
+    PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
+  target_compile_definitions(anystrata-gguf-ik2-vk PRIVATE IK2_HOST_AVX2=1)
+  target_link_libraries(anystrata-gguf-ik2-vk PRIVATE OpenMP::OpenMP_CXX)
+endif()
+target_link_libraries(anystrata-gguf-ik2-vk PRIVATE
+  strata_vk_blas                              # the cublas seam: ik2's GemmEx/Sgemm/Sgemv sites
+  strata_vk_ik2_stubs                         # the ik2 contract roster (109 traps)
+  ${VK_POLY_ENGINE_LIBS}                      # the runtime + core libs the engine reuses
+  strata_vk_compat strata_vk_stubs            # global stubs last: the link tail
+  Threads::Threads)

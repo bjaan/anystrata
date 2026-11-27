@@ -43,6 +43,7 @@ typedef cudaDataType_t cudaDataType;
 enum cublasComputeType_t {
     CUBLAS_COMPUTE_32F = 68,
     CUBLAS_COMPUTE_32F_FAST_TF32 = 77,
+    CUBLAS_COMPUTE_32F_PEDANTIC = 69,   // (ik2's relb GEMMs): this backend's ordered fp32 lane IS pedantic IEEE
 };
 enum cublasGemmAlgo_t {
     CUBLAS_GEMM_DEFAULT = -1,
@@ -63,6 +64,9 @@ cublasStatus_t cublasGetMathMode(cublasHandle_t handle, unsigned* mode);
 cublasStatus_t cublasSgemm_v2(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb,
                               int m, int n, int k, const float* alpha, const float* A, int lda,
                               const float* B, int ldb, const float* beta, float* C, int ldc);
+cublasStatus_t cublasSgemv(cublasHandle_t h, cublasOperation_t t, int m, int n, const float* alpha,
+                           const float* A, int lda, const float* x, int incx, const float* beta,
+                           float* y, int incy);
 cublasStatus_t cublasSgemmStridedBatched(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb,
                                          int m, int n, int k, const float* alpha, const float* A, int lda,
                                          long long strideA, const float* B, int ldb, long long strideB,

@@ -152,6 +152,7 @@ enum cudaDeviceAttr {
     cudaDevAttrComputeCapabilityMajor = 75,
     cudaDevAttrComputeCapabilityMinor = 76,
     cudaDevAttrIntegrated = 83,
+    cudaDevAttrConcurrentManagedAccess = 93,   // (ik2's IK2_KV_MANAGED probe)
 };
 
 // ---- opaque handles -------------------------------------------------------------------------------------
@@ -490,6 +491,33 @@ inline cudaError_t cudaHostGetDevicePointer(void** p, void* h, unsigned) {
         "strata-vk: no device alias for host memory (doorbell measured: host stores never reach a running kernel on RADV; use ring-then-launch)");
     return cudaErrorNotSupported;
 }
+
+// ---- managed memory (ik2's IK2_KV_MANAGED / IK2_PARK_WORK arms) -----------------------------------------
+// cudaMallocManaged on THIS backend is honest at rest: the arena's pieces are HOST_COHERENT-mapped
+// (the UMA load-path collapse, PORT-STATUS 2026-10-29), so a managed allocation is one arena
+// allocation with two working views - host code reads/writes it directly, launchers take it as an
+// arena offset (the kPtrBias wrap). What CUDA's migration would give - a LIVE device view of host
+// writes mid-kernel - is exactly what the doorbell probe measured RADV never delivers; ik2's park/
+// prefetch sites move pages between queue drains, which the submit fence already serializes, so the
+// no-op arms below are correct-by-construction, not luck. cudaDevAttrConcurrentManagedAccess stays
+// 0 (the switch's default): IK2_KV_MANAGED therefore dies with its own message on this box - the
+// page-migration KV mode wants per-access faults this driver does not give user memory.
+constexpr int cudaCpuDeviceId = -1;
+enum cudaMemoryAdvise {
+    cudaMemAdviseSetReadMostly = 1, cudaMemAdviseUnsetReadMostly = 2,
+    cudaMemAdviseSetPreferredLocation = 3, cudaMemAdviseUnsetPreferredLocation = 4,
+    cudaMemAdviseSetAccessedBy = 5, cudaMemAdviseUnsetAccessedBy = 6,
+};
+struct cudaMemLocation { enum cudaMemLocationType { cudaMemLocationTypeInvalid = 0, cudaMemLocationTypeDevice = 1, cudaMemLocationTypeHost = 2 } type; int id; };
+enum cudaMemAttachGlobal { cudaMemAttachGlobal = 0x01, cudaMemAttachHost = 0x02 };
+inline cudaError_t cudaMallocManaged(void** p, size_t bytes, unsigned = cudaMemAttachGlobal) { return cudaMalloc(p, bytes); }
+template <typename T> inline cudaError_t cudaMallocManaged(T** p, size_t b, unsigned f = cudaMemAttachGlobal) {
+    return cudaMallocManaged(reinterpret_cast<void**>(p), b, f);
+}
+inline cudaError_t cudaMemPrefetchAsync(const void*, size_t, int, cudaStream_t = nullptr) { return cudaSuccess; }   // one coherent arena: nothing migrates
+inline cudaError_t cudaMemPrefetchAsync(const void*, size_t, cudaMemLocation, unsigned = 0, cudaStream_t = nullptr) { return cudaSuccess; }
+inline cudaError_t cudaMemAdvise(const void*, size_t, cudaMemoryAdvise, int) { return cudaSuccess; }   // CUDA 12's int-device form (ik2 compiles this arm at CUDART 12040)
+inline cudaError_t cudaMemAdvise(const void*, size_t, cudaMemoryAdvise, cudaMemLocation) { return cudaSuccess; }  // CUDA 13's form (its wrapper compiles only at >= 13000)
 
 // ---- streams --------------------------------------------------------------------------------------------
 // The runtime's streams are opaque queue wrappers (today: one queue; null = the default queue).

@@ -4226,7 +4226,19 @@ int main(int argc, char** argv) {
     Shards S(model);
     Model M;
     Config& c = M.c;
-    const std::string a = "inkling2.";
+    const strata::MetaValue* arch_v = S.get("general.architecture");
+    // Unsloth's root GGUFs (2026-11-23 layout) namespace their keys by the arch name: an
+    // "inkling2_loop" file answers "inkling2_loop.block_count", not "inkling2.block_count"
+    // (Maya's reference file and the SQ packs say "inkling2"). Probe the arch's own prefix
+    // first, then the names model_family.hpp recognizes; tensor names (blk.N.*) are
+    // prefix-independent, so nothing else in the load changes.
+    std::vector<std::string> prefixes;
+    if (arch_v && arch_v->type == strata::MetaType::STRING && !arch_v->s.empty()) prefixes.push_back(arch_v->s);
+    for (const char* n : {"inkling2", "inkling2_loop", "inkling2_loop_text"})
+        if (std::find(prefixes.begin(), prefixes.end(), n) == prefixes.end()) prefixes.emplace_back(n);
+    std::string a = "inkling2.";
+    for (const auto& p : prefixes)
+        if (S.get(p + ".block_count")) { a = p + "."; break; }
     // a key under PR #32187's name, else under llama.cpp master's; a value master writes a visit (an array of equal
     // values) read as one
     auto key = [&](const char* k1, const char* k2 = nullptr) -> double {

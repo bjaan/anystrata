@@ -381,6 +381,15 @@ cublasStatus_t cublasSgemm_v2(cublasHandle_t handle, cublasOperation_t ta, cubla
     return gemm_one(*(Handle*) handle, ta, tb, m, n, k, *alpha, A, CUDA_R_32F, lda, B, CUDA_R_32F, ldb,
                     *beta, C, CUDA_R_32F, ldc);
 }
+// y = alpha * op(A) x + beta * y (ik2's drafter fold: OP_T over a [C][m] row-major head). incx/incy
+// beyond 1: the tree never passes them here; refuse by name rather than read wrong strides.
+cublasStatus_t cublasSgemv(cublasHandle_t handle, cublasOperation_t t, int m, int n, const float* alpha,
+                           const float* A, int lda, const float* x, int incx, const float* beta,
+                           float* y, int incy) {
+    if (!handle) return CUBLAS_STATUS_NOT_INITIALIZED;
+    if (incx != 1 || incy != 1) return CUBLAS_STATUS_NOT_SUPPORTED;
+    return cublasSgemm_v2(handle, t, CUBLAS_OP_N, m, 1, n, alpha, A, lda, x, n, beta, y, m);
+}
 cublasStatus_t cublasSgemmStridedBatched(cublasHandle_t handle, cublasOperation_t ta, cublasOperation_t tb,
                                          int m, int n, int k, const float* alpha, const float* A, int lda,
                                          long long strideA, const float* B, int ldb, long long strideB,
@@ -405,10 +414,14 @@ cublasStatus_t cublasGemmEx(cublasHandle_t handle, cublasOperation_t ta, cublasO
     if (!handle) return CUBLAS_STATUS_NOT_INITIALIZED;
     if (blas_time_on()) blas_stat_shape("GemmEx", m, n, k, 1);
     BlasClock clk("GemmEx", m, n, k, 1);
-    if (computeType != CUBLAS_COMPUTE_32F && computeType != CUBLAS_COMPUTE_32F_FAST_TF32)
+    if (computeType != CUBLAS_COMPUTE_32F && computeType != CUBLAS_COMPUTE_32F_FAST_TF32 &&
+        computeType != CUBLAS_COMPUTE_32F_PEDANTIC)
         return CUBLAS_STATUS_NOT_SUPPORTED;      // fp64/integer compute types: the tree never asks for them
     float a = load_scalar(alpha, CUDA_R_32F, 0), b = load_scalar(beta, CUDA_R_32F, 0);
-    if (gemm_gpu(ta, tb, m, n, k, a, A, Atype, lda, 0, B, Btype, ldb, 0, b, C, Ctype, ldc, 0, 1))
+    // PEDANTIC (ik2's relb GEMMs: Maya chose it because cuBLAS TF32/tensor paths drift): the GPU tiles
+    // contract per-dot on this backend, so a pedantic request takes the ordered-FP32 CPU lane by law.
+    if (computeType != CUBLAS_COMPUTE_32F_PEDANTIC &&
+        gemm_gpu(ta, tb, m, n, k, a, A, Atype, lda, 0, B, Btype, ldb, 0, b, C, Ctype, ldc, 0, 1))
         return CUBLAS_STATUS_SUCCESS;
     return gemm_one(*(Handle*) handle, ta, tb, m, n, k, a, A, Atype, lda, B, Btype, ldb, b, C, Ctype, ldc);
 }

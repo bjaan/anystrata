@@ -218,6 +218,39 @@ model-demanded kernel order -> parity gates -> teacher-forced correctness -> can
 - [ ] **Task 7.3: README's Vulkan column truth table** after each: `not ported` -> `untried`
   -> `end-to-end` only at its own green gate; per-engine trap rosters in PORT-STATUS (the
   roster IS the honest status; 85 todo marks and counting per engine).
+- [ ] **Task 7.4: `anystrata-gguf-ik2` / `inkling2` — Inkling 2 Mini (multimodal).**
+  ADDED 2026-11-27 with upstream merge 9f75192 (PR #34). WHY now: the user has the Unsloth
+  UD-Q4_K_XL GGUF on this box and wants it served; the CUDA/Metal engines arrived whole.
+  THE SURFACE (measured, not guessed): `src/ik2/` is a STANDALONE engine — its own 103
+  `__global__` kernels (89 in ik2_kernels.cu, 6 in ik2_main.cu, 8 in ik2_draft.cu), its own
+  GGUF shard reader, its own expert pool + eviction (Pool: main/prob/ghost, scan-resistant),
+  its own cublas users (20 call sites) and its OWN cudaGraph capture path (8 sites) — it does
+  NOT link strata_kernels, so the existing poly/pack rosters cover NONE of it. CMake guards
+  it CUDA-or-Metal-only by design ("requires an Ampere or newer GPU"). Weight formats it
+  decodes: NVFP4 (ggml type 40), Q5_K, Q6_K, Q8_0, IQ3_XXS, IQ4_XS (+ FP8 KV, the looped
+  24-layer/48-application geometry, local+global hybrid attention, INT8-limb DP4A lanes).
+  BRING-UP SHAPE (the proven recipe, per engine): a new `vulkan/src/ik2/` mirror —
+  (1) host tree compiles unchanged through the compat layer (ik2_cpu.cpp / ik2_cpu_deep.cpp
+  are plain AVX2/FMA host lanes; the pool, the shard reader, the sampler are host);
+  (2) a generated trap roster over the 103 kernels (gen_ik2_stubs.py, the pack generator's
+  shape) so `anystrata-gguf-ik2-vk` LINKS and halts at its first demanded kernel by name;
+  (3) kernel-by-kernel ports with host-ref parity, in model-demanded order (load -> embed ->
+  the looped layer's rms/gate/attention -> the NVFP4/Q8 expert lanes -> logits/sampler);
+  (4) the traps the RADV laws will bite first: the `mma.sync` tensor-core paths (17 asm sites
+  -> ordered-FP32 fallback, PORT-NOTES lineage), `__constant__` tables, the doorbell-free
+  staging (host stores invisible to a running kernel), and ik2's own graph capture -> the
+  vk_runtime graph layer poly already uses.
+  FILES: Unsloth Inkling-2-Mini-UD-Q4_K_XL.gguf (17.6 GB, sha256 from the HF tree) +
+  mmproj-F16.gguf (the front end's mtmd path needs no port). On 15 GB UMA the whole model
+  does NOT fit: it is a --cache-gb / expert-pool regime from day one — the pool is host
+  code, so the mmap-style tier is the bring-up arm; the Q2/XS quants (IQ2_XXS 8.5 GB) are
+  the full-residency candidates once NVFP4/IQ lanes are green.
+  GATE: same ladder — ctest + traps by name, then the model gate: bench/inkling/parity.py
+  against Maya's oracle on a CUDA box is upstream's bar; HERE the bar is the ik2 kernel parity
+  tests (tests/ik2_kernels_test.cu, 2,710 lines of CUDA-ref-vs-kernel checks) ported as
+  host-ref parity per kernel, and a greedy Inkling answer pinned as this engine's canary.
+  ORDER vs 7.1/7.2: 7.1 (pack) is mid-flight and its traps are hot; 7.4 starts at rung 1
+  (link + roster) as a NEW branch and never competes for a model-gate slot (law 10).
 
 Order stays demand-driven and one-engine-at-a-time (law 10 applies to bring-up legs on a
 15 GB box). The old 7.1 finding stands unchanged: no qwen35-DENSE family exists upstream or
