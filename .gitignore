@@ -11,6 +11,8 @@ bench/micro/*.txt
 *.log
 build*/
 pack/
+# NOT vulkan/src/pack/: the Phase-7.1 trap roster's sources (a generated dir name that collides with the model-pack pattern)
+!vulkan/src/pack/
 logs/
 __pycache__/
 .pytest_cache/
