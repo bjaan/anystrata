@@ -1055,7 +1055,7 @@ target_link_libraries(anystrata-pack-vk PRIVATE
 # The bar for this rung is the pack's: the binary LINKS and halts at the first DEMANDED kernel,
 # named. The traps are the roster; the halt point advancing is the progress.
 add_library(strata_vk_ik2_stubs STATIC
-  src/ik2/stubs_gen.cpp src/ik2/host_decode.cpp)
+  src/ik2/stubs_gen.cpp src/ik2/host_decode.cpp src/ik2/host_queries.cpp)
 target_include_directories(strata_vk_ik2_stubs PUBLIC
   ${STRATA_ROOT}/include ${STRATA_ROOT}/src/ik2 ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/vulkan_compat)

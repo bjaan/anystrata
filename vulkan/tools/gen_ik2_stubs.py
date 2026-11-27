@@ -48,6 +48,10 @@ INCLUDES = ["-I", os.path.join(ROOT, "vulkan", "include", "strata", "vulkan_comp
 # decode_host/decode_value (6094 + 2007, host loop over ggml's block decodes). ik2_draft.hpp's
 # load/fold/... are NOT host: they launch; they stay trapped.
 HOST_DEFINED = {"ik2::k::block_values", "ik2::k::block_bytes", "ik2::k::decode_host"}
+# The launch-shape queries with real host arms in vulkan/src/ik2/host_queries.cpp (occupancy
+# arithmetic, no kernel body): emitted by the contract headers but never trapped — the pack
+# roster's PORTED rule, applied at generation so no trap member shadows the definition.
+HOST_ARMED = {"ik2::k::attn_flash_splits", "ik2::k::attn_decode_mma_blocks", "ik2::k::attn_decode_mma_scratch"}
 
 def ast_of(header):
     tu = tempfile.NamedTemporaryFile("w", suffix=".cpp", delete=False)
@@ -130,7 +134,7 @@ def main():
     # pack roster's undefined-filter law, applied by hand here: the link leaves none undefined).
     pack = [d for d in all_decls
             if d["qual"].startswith("ik2::k::") and "type" in d
-            and d["qual"] not in defined]
+            and d["qual"] not in defined and d["qual"] not in HOST_ARMED]
     seen, uniq = set(), []
     for d in pack:
         if d["qual"] in seen: continue
