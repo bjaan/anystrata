@@ -1066,3 +1066,45 @@ inconclusive, exit 2); the false alarm is exactly why "compare ids" must never b
 with "got no ids". The serve held :18090's engine slot during the storm; one engine at a time
 (law 10) applies to verification legs too — stop, leg, restart.
 
+
+## Phase 7.4 — Inkling 2 Mini (`anystrata-gguf-ik2-vk`): rung 1 LINKS (2026-11-27)
+
+upstream merge 9f75192 (PR #34) brought Maya's STANDALONE CUDA engine: src/ik2, 103 __global__
+of its own (89 kernels.cu + 6 main.cu + 8 draft.cu), its own GGUF shard reader, expert pool +
+S3-FIFO eviction, cublas users, and its own cudaGraph captures — it links no strata_kernels, so
+the poly/pack rosters cover none of it. Its weight formats: NVFP4 (new), Q5_K/Q6_K/Q8_0/
+IQ3_XXS/IQ4_XS (all five already ported+parity-green from qwen35moe — the head start).
+
+Rung 1 (commit 73b3227, the 470fdad shape): the host tree compiles unchanged through the compat
+layer; the contract is trapped by name; the binary LINKS and halts on a real kernel demand.
+- vulkan/tools/gen_ik2_stubs.py -> src/ik2/stubs_gen.cpp: 101 traps over ik2_kernels.cuh
+  (ik2::draft:: stays OUT: draft_vk.cpp defines it whole, its launches land on its own traps).
+- vulkan/tools/migrate_ik2.py -> src/ik2/{main,draft}_vk.cpp: GENERATED from the .cu sources
+  (verbatim host tree; the 14 TU-internal __global__ bodies -> named static traps with exact
+  signatures; <<<g,b,0,s>>> -> bared calls; a nonzero shared-mem launch ABORTS the generator
+  rather than losing the size). PORTED set grows as kernels land; re-run to regenerate.
+- src/ik2/host_decode.cpp: block_values / block_bytes / decode_host transcribed verbatim from
+  ik2_kernels.cu's __host__ arms — the load path calls decode_host five times before any kernel
+  (embedding gather); trapping those would abort a CUDA-complete load (the HEADER_HOST law).
+- compat: cudaMallocManaged/Prefetch/Advise + cudaCpuDeviceId (honest arena arms: the UMA
+  pieces are HOST_COHERENT, so managed == one arena allocation with two views AT REST; the
+  live-migration semantics RADV never gives is the doorbell law restated; ConcurrentManagedAccess
+  stays 0 so IK2_KV_MANAGED dies with its own message); CUBLAS_COMPUTE_32F_PEDANTIC -> the
+  ordered-FP32 CPU lane BY LAW (the GPU tiles contract per-dot); cublasSgemv -> Sgemm n=1
+  (inc != 1 refused by name).
+- src/ik2/ik2_main.cu, the fork's ONE edit to the ik2 tree (recorded in UPSTREAM.md): the
+  arch-key prefix probe. Unsloth's root GGUFs namespace metadata by arch name
+  (inkling2_loop.block_count); Maya's reference file says inkling2.*.
+
+MEASURED (the halt point, this box): the binary probes the BC-250, loads the hash-verified
+Unsloth UD-IQ2_XXS (8.49 GB — the quant sized for this board; the 17.6 GB Q4_K_XL is the
+--cache-gb/pool regime), and halts named at
+  `strata-vk: ik2::k::attn_decode_mma_blocks has no Vulkan implementation yet`
+— past the whole load path (shard reader, host decodes, arena staging). The demand order from
+here is the model-demanded order: the decode attention family first, then prefill's flash/probs,
+the NVFP4/quant expert lanes, the loop-gate family, the drafter. ctest 17/17 unchanged.
+
+Model files: /home/bert/models/Inkling-2-Mini-GGUF/ (Unsloth UD-Q4_K_XL 17.6 GB sha256
+e6427665...f3cd3, UD-IQ2_XXS 8.49 GB sha256 2f953a44...c544, mmproj-F16 3bff75ff...c5f — all
+three verified against the HF LFS oids 2026-11-27). The front end already serves the tokenizer/
+image path for these files (inkling_chat.py green; inkling2_loop arch names accepted).
