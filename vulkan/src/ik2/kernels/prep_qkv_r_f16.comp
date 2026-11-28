@@ -1,0 +1,169 @@
+// ik2_prep_qkv_r_f16.comp — prep_qkv_r_impl_kernel<uint16_t> of src/ik2/ik2_kernels.cu:355-405
+// behind the three f16 contract entry points (prep_qkv_r_f16 / _f16_at / _f16_block at
+// :5153/:5163/:5175 — the CUDA build instantiates ONE kernel template; the arms differ only in
+// parameters, which ik2_prep_qkv_r_vk.cpp reproduces). One workgroup of 32 lanes a warp-group:
+// q head rows (l2clip, in place + optional f16 copy), k cache rows (l2clip -> f16 cache), v
+// cache rows (rms -> f16 cache), r rows (l2clip, d_rel wide), then the optional sink dots.
+//
+// The warp helpers transcribe fold-for-fold (precise marks): l2clip_warp (:253) float4 arm —
+// D == 128, one float4 a lane — and the strided loop arm for d_rel; rms_f16_warp (:282) the
+// same shape; the sink dot h2f(w[j]) * sx[j] strided + wsum. wsum = the xor butterfly
+// 16,8,4,2,1 over ONE subgroup (force_subgroup32: gfx1013's 64-wide subgroups split to CUDA
+// warps exactly — PORT-NOTES law). rsqrtf -> 1.0/sqrt (the rms port's recorded law: this glslc
+// has no float inverseSqrt overload; 1/sqrt is strictly closer to the double reference than
+// CUDA's intrinsic). logf over positions <= 344,064: no Cody-Waite exposure (that law is for
+// sin/cos and pow). q/r rows are IN PLACE like CUDA's (qp aliases src); the value-passing
+// clip4/rms4 helpers keep the fold order without buffer-aliasing macros.
+#version 450
+
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 32) in;
+
+layout(std430, binding = 0)           buffer Q   { float v[]; } bq;    // q rows (in and out)
+layout(std430, binding = 1)  readonly buffer QC  { float v[]; } bqc;   // q clip scales (dummy when has_qclip = 0)
+layout(std430, binding = 2)  readonly buffer KIN { float v[]; } bki;
+layout(std430, binding = 3)          buffer KC   { uint  v[]; } bkc;   // f16 pairs
+layout(std430, binding = 4)  readonly buffer VIN { float v[]; } bvi;
+layout(std430, binding = 5)          buffer VC   { uint  v[]; } bvc;   // f16 pairs
+layout(std430, binding = 6)           buffer R   { float v[]; } br;    // r rows (in and out)
+layout(std430, binding = 7)  readonly buffer RC  { float v[]; } brc;   // r clip scales
+layout(std430, binding = 8)  readonly buffer POS { int   v[]; } bp;    // positions (dummy when has_pos = 0)
+layout(std430, binding = 9)          buffer Q16  { uint  v[]; } bq16;  // f16 q copy (dummy when has_q16 = 0)
+layout(std430, binding = 10) readonly buffer SW  { uint  v[]; } bsw;   // sink_w [H][sink_k] f16 (dummy when 0)
+layout(std430, binding = 11) readonly buffer SX  { float v[]; } bsx;   // sink_x [T][sink_k] (dummy when 0)
+layout(std430, binding = 12)          buffer SY  { float v[]; } bsy;   // sink_y [T][H] (dummy when 0)
+
+layout(push_constant) uniform PC {
+    uint T, H, KVh, D, d_rel;
+    float qk_clip, rel_clip, eps, alpha, n_floor;
+    uint pos0, kv_cap;
+    uint q_ld, r_ld;
+    uint flags;             // 1 qclip, 2 rclip, 4 pos (log-scale), 8 q16, 16 sink, 32 pos0 <- pos[0]
+    uint sink_k;
+} pc;
+
+#include "ik2_fp.glslh"
+
+float wsum32(float v) {
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+// l2clip_warp (ik2_kernels.cu:253), float4 arm, fold-for-fold:
+//   v_i = x_i * s_i; p = v0*v0 + v1*v1; q = v2*v2 + v3*v3; nrm = sqrtf(wsum(p + q));
+//   f = fminf(1, th / (nrm + 1e-6)) * tau; o_i = v_i * f.
+void clip4(float x0, float x1, float x2, float x3,
+           float s0, float s1, float s2, float s3,
+           float th, float tau,
+           out float o0, out float o1, out float o2, out float o3) {
+    const float v0 = x0 * s0, v1 = x1 * s1, v2 = x2 * s2, v3 = x3 * s3;
+    precise float p = v0 * v0 + v1 * v1;
+    precise float q = v2 * v2 + v3 * v3;
+    const float nrm = sqrt(wsum32(p + q));
+    const float f = min(1.0, th / (nrm + 1e-6)) * tau;
+    o0 = v0 * f; o1 = v1 * f; o2 = v2 * f; o3 = v3 * f;
+}
+
+// rms_f16_warp (ik2_kernels.cu:282), float4 arm: rs = rsqrtf(wsum(x^2)/D + eps)
+void rms4(float x0, float x1, float x2, float x3, float epsv, float Df,
+          out float o0, out float o1, out float o2, out float o3) {
+    precise float p = x0 * x0 + x1 * x1;
+    precise float q = x2 * x2 + x3 * x3;
+    const float rs = 1.0 / sqrt(wsum32(p + q) / Df + epsv);
+    o0 = x0 * rs; o1 = x1 * rs; o2 = x2 * rs; o3 = x3 * rs;
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint per_tok = 2u * pc.H + 2u * pc.KVh;
+    const uint gid = gl_WorkGroupID.x;
+    const uint q_ld = pc.q_ld == 0u ? pc.H * pc.D : pc.q_ld;
+    const uint r_ld = pc.r_ld == 0u ? pc.H * pc.d_rel : pc.r_ld;
+    const int has_qclip = int((pc.flags >> 0u) & 1u), has_rclip = int((pc.flags >> 1u) & 1u);
+    const int has_pos = int((pc.flags >> 2u) & 1u), has_q16 = int((pc.flags >> 3u) & 1u);
+    const int has_sink = int((pc.flags >> 4u) & 1u);
+    uint pos0 = pc.pos0;
+    if (((pc.flags >> 5u) & 1u) != 0u) pos0 = uint(bp.v[0]);      // CUDA: if (pos0_d) pos0 = *pos0_d
+
+    if (gid >= pc.T * per_tok) {
+        // the sinks (CUDA's extra groups): sink_y[t][h] = sink_w[h] . sink_x[t]
+        const uint i = gid - pc.T * per_tok, t = i / pc.H, h = i % pc.H;
+        if (has_sink == 0 || t >= pc.T) return;
+        float a = 0.0;
+        for (uint j = lane; j < pc.sink_k; j += 32u) {
+            const uint w = bsw.v[(h * pc.sink_k + j) >> 1u];
+            precise float p = ik2_half_bits_to_f(ik2_u16_at(w, h * pc.sink_k + j)) * bsx.v[t * pc.sink_k + j];
+            precise float s = a + p;
+            a = s;
+        }
+        a = wsum32(a);
+        if (lane == 0u) bsy.v[t * pc.H + h] = a;
+        return;
+    }
+
+    const uint t = gid / per_tok, rem = gid % per_tok;
+    const float tau = (has_pos != 0)
+        ? 1.0 + pc.alpha * log(max(1.0, (float(bp.v[t]) + 1.0) / pc.n_floor))
+        : 1.0;
+
+    if (rem < pc.H) {                                     // q head rows: l2clip in place + f16 copy
+        const uint row = t * q_ld + rem * pc.D, sco = rem * pc.D, l4 = lane * 4u;
+        const float x0 = bq.v[row + l4], x1 = bq.v[row + l4 + 1u], x2 = bq.v[row + l4 + 2u], x3 = bq.v[row + l4 + 3u];
+        const float s0 = has_qclip != 0 ? bqc.v[sco + l4]      : 1.0;
+        const float s1 = has_qclip != 0 ? bqc.v[sco + l4 + 1u] : 1.0;
+        const float s2 = has_qclip != 0 ? bqc.v[sco + l4 + 2u] : 1.0;
+        const float s3 = has_qclip != 0 ? bqc.v[sco + l4 + 3u] : 1.0;
+        float o0, o1, o2, o3;
+        clip4(x0, x1, x2, x3, s0, s1, s2, s3, pc.qk_clip, tau, o0, o1, o2, o3);
+        bq.v[row + l4] = o0;                              // CUDA writes qp (the q row) in place
+        bq.v[row + l4 + 1u] = o1;
+        bq.v[row + l4 + 2u] = o2;
+        bq.v[row + l4 + 3u] = o3;
+        if (has_q16 != 0) {
+            const uint o = ((t * pc.H + rem) * pc.D) >> 1u;
+            bq16.v[o + lane]      = ik2_f16_rn_bits(o0) | (ik2_f16_rn_bits(o1) << 16u);
+            bq16.v[o + lane + 1u] = ik2_f16_rn_bits(o2) | (ik2_f16_rn_bits(o3) << 16u);
+        }
+    } else if (rem < pc.H + pc.KVh) {                     // k cache rows: l2clip -> f16 cache
+        const uint kv = rem - pc.H;
+        const uint slot = pc.kv_cap > 0u ? (pos0 + t) % pc.kv_cap : (pos0 + t);
+        const uint src = (t * pc.KVh + kv) * pc.D, l4 = lane * 4u;
+        const float x0 = bki.v[src + l4], x1 = bki.v[src + l4 + 1u], x2 = bki.v[src + l4 + 2u], x3 = bki.v[src + l4 + 3u];
+        float o0, o1, o2, o3;
+        clip4(x0, x1, x2, x3, 1.0, 1.0, 1.0, 1.0, pc.qk_clip, 1.0, o0, o1, o2, o3);
+        const uint o = ((slot * pc.KVh + kv) * pc.D) >> 1u;
+        bkc.v[o + lane]      = ik2_f16_rn_bits(o0) | (ik2_f16_rn_bits(o1) << 16u);
+        bkc.v[o + lane + 1u] = ik2_f16_rn_bits(o2) | (ik2_f16_rn_bits(o3) << 16u);
+    } else if (rem < pc.H + 2u * pc.KVh) {                // v cache rows: rms -> f16 cache
+        const uint kv = rem - pc.H - pc.KVh;
+        const uint slot = pc.kv_cap > 0u ? (pos0 + t) % pc.kv_cap : (pos0 + t);
+        const uint src = (t * pc.KVh + kv) * pc.D, l4 = lane * 4u;
+        const float x0 = bvi.v[src + l4], x1 = bvi.v[src + l4 + 1u], x2 = bvi.v[src + l4 + 2u], x3 = bvi.v[src + l4 + 3u];
+        float o0, o1, o2, o3;
+        rms4(x0, x1, x2, x3, pc.eps, float(pc.D), o0, o1, o2, o3);
+        const uint o = ((slot * pc.KVh + kv) * pc.D) >> 1u;
+        bvc.v[o + lane]      = ik2_f16_rn_bits(o0) | (ik2_f16_rn_bits(o1) << 16u);
+        bvc.v[o + lane + 1u] = ik2_f16_rn_bits(o2) | (ik2_f16_rn_bits(o3) << 16u);
+    } else {                                              // r rows: l2clip, d_rel wide (loop arm)
+        const uint h = rem - pc.H - 2u * pc.KVh;
+        const uint row = t * r_ld + h * pc.d_rel;
+        float a = 0.0;
+        for (uint d = lane; d < pc.d_rel; d += 32u) {
+            const float v = br.v[row + d] * (has_rclip != 0 ? brc.v[h * pc.d_rel + d] : 1.0);
+            precise float s = a + v * v;
+            a = s;
+        }
+        const float nrm = sqrt(wsum32(a));
+        const float f = min(1.0, pc.rel_clip / (nrm + 1e-6)) * tau;
+        for (uint d = lane; d < pc.d_rel; d += 32u) {
+            const float v = br.v[row + d] * (has_rclip != 0 ? brc.v[h * pc.d_rel + d] : 1.0);
+            precise float o = v * f;
+            br.v[row + d] = o;
+        }
+    }
+}
