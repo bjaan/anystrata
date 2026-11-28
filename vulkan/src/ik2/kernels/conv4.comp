@@ -1,0 +1,93 @@
+// ik2_conv4.comp — conv4_fused_kernel / conv4_tiled_kernel / conv4_hist_kernel of
+// src/ik2/ik2_kernels.cu:427-500, one kernel with the arm selected by push flags (the CUDA
+// launcher picks fused for T <= kConvFusedMaxT=16, tiled+hist for larger; the arithmetic of
+// both recurrence arms is the same per-token step — transcribed fold-for-fold, precise-marked
+// against CUDA's left-to-right accumulation).
+//
+// arm 0 (fused):  one work item a channel c; walks t = 0..T-1; writes y, updates hist in place.
+// arm 1 (tiled):  work item (c, tile): t0 = tile * 16, seeds h0..h2 from xp_at (hist rows then
+//                 x, the CUDA lambda verbatim); writes y only.
+// arm 2 (hist):   one work item a channel; hist[j*C+c] = row (T+j) of xp — the in-place tail
+//                 shift of conv4_hist_kernel (reads rows past the ones written; the CUDA note).
+// One launch per arm (the launcher's groups select: the CUDA tiled arm is grid(C/128, tiles) —
+// flattened here like unpack_segments).
+#version 450
+
+layout(local_size_x = 128) in;   // the CUDA fused/tiled launch is 128 threads
+
+layout(std430, binding = 0) readonly buffer X  { float v[]; } bx;
+layout(std430, binding = 1)           buffer HIST { float v[]; } bh;   // written by arms 0 and 2
+layout(std430, binding = 2) readonly buffer W  { float v[]; } bw;
+layout(std430, binding = 3) readonly buffer DYN { float v[]; } bd;     // dummy (size 4) when has_dyn = 0
+layout(std430, binding = 4) readonly buffer RES { float v[]; } br;     // dummy when has_res = 0
+layout(std430, binding = 5)           buffer Y  { float v[]; } by;     // dummy for arm 2
+
+layout(push_constant) uniform PC {
+    uint T; uint C; uint heads;
+    uint arm;          // 0 fused, 1 tiled, 2 hist
+    uint has_dyn; uint has_res;
+} pc;
+
+// the xp_at lambda of conv4_tiled_kernel (:456): row r < 3 comes from hist, else from x
+float xp_at(uint r, uint c) {
+    return r < 3u ? bh.v[r * pc.C + c] : bx.v[(r - 3u) * pc.C + c];
+}
+
+void main() {
+    // the CUDA fused/hist arms are 1D over channels; the tiled arm is grid(C/128, tiles) —
+    // flattened into x here (the runtime launches 1D groups): item g serves (g % C, g / C).
+    const uint g = gl_GlobalInvocationID.x;
+    uint c;
+    if (pc.arm == 1u) { c = g % pc.C; if (g / pc.C >= (pc.T + 15u) / 16u) return; }
+    else { c = g; if (c >= pc.C) return; }
+
+    if (pc.arm == 2u) {                                  // conv4_hist_kernel: the tail shift
+        for (uint j = 0u; j < 3u; ++j) {
+            const uint r = pc.T + j;                     // (row T + j of xp; in place)
+            bh.v[j * pc.C + c] = xp_at(r, c);
+        }
+        return;
+    }
+
+    uint t0 = 0u, t1 = pc.T;
+    if (pc.arm == 1u) {                                  // tiled: this launch's tile of tokens
+        t0 = (g / pc.C) * 16u;
+        t1 = min(pc.T, t0 + 16u);
+    }
+    float h0 = (pc.arm == 1u) ? xp_at(t0, c) : bh.v[c];
+    float h1 = (pc.arm == 1u) ? xp_at(t0 + 1u, c) : bh.v[pc.C + c];
+    float h2 = (pc.arm == 1u) ? xp_at(t0 + 2u, c) : bh.v[2u * pc.C + c];
+
+    const uint wc = c * 4u;
+    const float w0 = bw.v[wc], w1 = bw.v[wc + 1u], w2 = bw.v[wc + 2u], w3 = bw.v[wc + 3u];
+    const uint d_head = c / (pc.C / pc.heads);           // (dyn: per head, 4 coefficients)
+    const uint d_base = pc.has_dyn != 0u ? d_head * 4u : 0u;
+    const uint d_stride = pc.heads * 4u;
+
+    for (uint t = t0; t < t1; ++t) {
+        const uint tc = t * pc.C + c;
+        const float x_new = bx.v[tc];
+        // CUDA: a = w0*h0 + w1*h1 + w2*h2 + w3*x_new — left fold, no contraction across steps
+        precise float a = w0 * h0;
+        precise float b = a + w1 * h1;
+        precise float d = b + w2 * h2;
+        precise float e = d + w3 * x_new;
+        a = e;
+        if (pc.has_dyn != 0u) {
+            const uint dc = d_base + t * d_stride;
+            precise float p = bd.v[dc] * x_new;
+            precise float q = p + bd.v[dc + 1u] * h2;
+            precise float r = q + bd.v[dc + 2u] * h1;
+            precise float s = r + bd.v[dc + 3u] * h0;
+            precise float u2 = a + s;                    // CUDA: a += (the four terms)
+            a = u2;
+        }
+        if (pc.has_res != 0u) { precise float v2 = a + br.v[tc]; a = v2; }
+        by.v[tc] = a;
+        h0 = h1; h1 = h2; h2 = x_new;
+    }
+
+    if (pc.arm == 0u) {                                  // fused: the hist rides along
+        bh.v[c] = h0; bh.v[pc.C + c] = h1; bh.v[2u * pc.C + c] = h2;
+    }
+}
