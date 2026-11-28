@@ -504,8 +504,9 @@ struct SegPack {
 };
 // (float4 a thread when every width is a multiple of 4 - the segments' lookup unrolled, so the parameters stay in
 // the constant bank instead of being copied to local memory for a dynamic index)
-static void unpack_segments4_kernel(const float4* src __attribute__((unused)), int T __attribute__((unused)), SegPack p __attribute__((unused))) { strata::vk_engine::missing("ik2::internal::unpack_segments4_kernel"); }
-static void unpack_segments_kernel(const float* src __attribute__((unused)), int T __attribute__((unused)), SegPack p __attribute__((unused))) { strata::vk_engine::missing("ik2::internal::unpack_segments_kernel"); }
+extern "C" void ik2vk_unpack_segments(const float* src, int T, float* const dst[6], const int off[7], int n, int vec4);
+static void unpack_segments4_kernel(const float4* src, int T, SegPack p) { ik2vk_unpack_segments((const float*) src, T, p.dst, p.off, p.n, 1); }
+static void unpack_segments_kernel(const float* src, int T, SegPack p) { ik2vk_unpack_segments(src, T, p.dst, p.off, p.n, 0); }
 void unpack_segments(const float* src, int T, const std::initializer_list<std::pair<float*, int>>& segs, cudaStream_t s) {
     SegPack p{};
     p.n = (int) segs.size();

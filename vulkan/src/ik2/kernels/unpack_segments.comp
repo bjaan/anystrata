@@ -1,0 +1,71 @@
+// ik2_unpack_segments.comp — the unpack_segments pair of src/ik2/ik2_main.cu:498-523
+// (both arms in one kernel: vec4 selects the float4 path, else the scalar one — the CUDA build
+// launches one or the other by alignment; the values written are identical). The engine's
+// fused-qkv splitter: row t of src (stride off[n] floats) scattered into up to 6 destination
+// rows by segment. The CUDA grid was dim3(ceil(stride4/256), T); flattened to 1D here (the
+// runtime launches 1D groups). Segment bounds arrive in the ARM'S units (the launcher /4s them
+// for vec4), so both arms share one comparison shape: lane in [seg[s], seg[s+1]).
+// The float4 arm reads/writes four scalars (a std430 block holds ONE runtime array; the four
+// consecutive floats are the same bytes and values as CUDA's float4 store — RADV coalesces).
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer SRC { float v[]; } bs;
+layout(std430, binding = 1)           buffer D0 { float v[]; } b0;
+layout(std430, binding = 2)           buffer D1 { float v[]; } b1;
+layout(std430, binding = 3)           buffer D2 { float v[]; } b2;
+layout(std430, binding = 4)           buffer D3 { float v[]; } b3;
+layout(std430, binding = 5)           buffer D4 { float v[]; } b4;
+layout(std430, binding = 6)           buffer D5 { float v[]; } b5;
+
+layout(push_constant) uniform PC {
+    uint per_row;     // lanes a row: stride4 (vec4) or stride (scalar) — CUDA's guard unit
+    uint T;
+    uint n;           // segments (1..6)
+    uint is4;        // float4 arm
+    uint off0, off1, off2, off3, off4, off5, off6;   // bounds in the arm's units
+} pc;
+
+void write_row(uint s, uint o, float a, float b, float c, float d) {
+    if (s == 0u) { b0.v[o] = a; b0.v[o+1u] = b; b0.v[o+2u] = c; b0.v[o+3u] = d; }
+    else if (s == 1u) { b1.v[o] = a; b1.v[o+1u] = b; b1.v[o+2u] = c; b1.v[o+3u] = d; }
+    else if (s == 2u) { b2.v[o] = a; b2.v[o+1u] = b; b2.v[o+2u] = c; b2.v[o+3u] = d; }
+    else if (s == 3u) { b3.v[o] = a; b3.v[o+1u] = b; b3.v[o+2u] = c; b3.v[o+3u] = d; }
+    else if (s == 4u) { b4.v[o] = a; b4.v[o+1u] = b; b4.v[o+2u] = c; b4.v[o+3u] = d; }
+    else            { b5.v[o] = a; b5.v[o+1u] = b; b5.v[o+2u] = c; b5.v[o+3u] = d; }
+}
+
+void main() {
+    const uint g = gl_GlobalInvocationID.x;
+    if (pc.per_row == 0u || pc.T == 0u) return;
+    const uint t = g / pc.per_row;
+    const uint lane = g - t * pc.per_row;
+    if (t >= pc.T) return;
+
+    const uint segs[7] = uint[7](pc.off0, pc.off1, pc.off2, pc.off3, pc.off4, pc.off5, pc.off6);
+    if (pc.is4 != 0u) {
+        const uint so = (t * pc.per_row + lane) * 4u;
+        const float a = bs.v[so], b = bs.v[so + 1u], c = bs.v[so + 2u], d = bs.v[so + 3u];
+        for (uint s = 0u; s < 6u; ++s) {
+            if (s < pc.n && lane >= segs[s] && lane < segs[s + 1u]) {
+                const uint w4 = segs[s + 1u] - segs[s];
+                write_row(s, (t * w4 + (lane - segs[s])) * 4u, a, b, c, d);
+            }
+        }
+    } else {
+        const float v = bs.v[t * pc.per_row + lane];
+        for (uint s = 0u; s < 6u; ++s) {
+            if (s < pc.n && lane >= segs[s] && lane < segs[s + 1u]) {
+                const uint w = segs[s + 1u] - segs[s];
+                const uint o = t * w + (lane - segs[s]);
+                if      (s == 0u) b0.v[o] = v;
+                else if (s == 1u) b1.v[o] = v;
+                else if (s == 2u) b2.v[o] = v;
+                else if (s == 3u) b3.v[o] = v;
+                else if (s == 4u) b4.v[o] = v;
+                else              b5.v[o] = v;
+            }
+        }
+    }
+}

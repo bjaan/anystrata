@@ -1063,6 +1063,8 @@ strata_vk_kernel(ik2_decode_f16 SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/ik2/kern
                  LAUNCHER src/ik2/kernels/decode_f16_vk.cpp)
 strata_vk_kernel(ik2_rms SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/ik2/kernels COMP rms.comp
                  LAUNCHER src/ik2/kernels/rms_vk.cpp)
+strata_vk_kernel(ik2_unpack_segments SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/ik2/kernels COMP unpack_segments.comp
+                 LAUNCHER src/ik2/kernels/unpack_segments_vk.cpp)
 strata_vk_kernel(ik2_rms_f16 SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/ik2/kernels COMP rms.comp
                  LAUNCHER src/ik2/kernels/rms_f16_vk.cpp)
 foreach(_k ik2_to_f16 ik2_decode_f16 ik2_rms ik2_rms_f16)
@@ -1086,6 +1088,11 @@ target_compile_options(ik2_decode_f16_vk_parity PRIVATE -mf16c)
 target_link_libraries(ik2_decode_f16_vk_parity PRIVATE strata_vk_kernel_ik2_decode_f16 strata_vk_runtime strata_vk_compat
   strata_vk_ik2_stubs)   # host_decode.o: the block tables + the decode_host reference (link tail: no trap object gets pulled)
 add_test(NAME ik2_decode_f16_vk_parity COMMAND ik2_decode_f16_vk_parity --selftest)
+add_executable(ik2_unpack_segments_vk_parity src/tests/ik2_unpack_segments_vk_parity.cpp)
+target_include_directories(ik2_unpack_segments_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(ik2_unpack_segments_vk_parity PRIVATE strata_vk_kernel_ik2_unpack_segments strata_vk_runtime strata_vk_compat)
+add_test(NAME ik2_unpack_segments_vk_parity COMMAND ik2_unpack_segments_vk_parity)
+
 add_executable(ik2_rms_vk_parity src/tests/ik2_rms_vk_parity.cpp)
 target_include_directories(ik2_rms_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(ik2_rms_vk_parity PRIVATE -mf16c)   # the SSE2 RNE reference (the decode parity precedent)
@@ -1109,7 +1116,7 @@ if(OpenMP_CXX_FOUND)
 endif()
 target_link_libraries(anystrata-gguf-ik2-vk PRIVATE
   strata_vk_blas                              # the cublas seam: ik2's GemmEx/Sgemm/Sgemv sites
-  strata_vk_kernel_ik2_rms strata_vk_kernel_ik2_rms_f16 strata_vk_kernel_ik2_decode_f16 strata_vk_kernel_ik2_to_f16   # ported kernels: before the stubs, the launcher wins
+  strata_vk_kernel_ik2_rms strata_vk_kernel_ik2_rms_f16 strata_vk_kernel_ik2_unpack_segments strata_vk_kernel_ik2_decode_f16 strata_vk_kernel_ik2_to_f16   # ported kernels: before the stubs, the launcher wins
   strata_vk_ik2_stubs                         # the ik2 contract roster (traps by name)
   ${VK_POLY_ENGINE_LIBS}                      # the runtime + core libs the engine reuses
   strata_vk_compat strata_vk_stubs            # global stubs last: the link tail
