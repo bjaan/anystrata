@@ -51,7 +51,12 @@ HOST_DEFINED = {"ik2::k::block_values", "ik2::k::block_bytes", "ik2::k::decode_h
 # The launch-shape queries with real host arms in vulkan/src/ik2/host_queries.cpp (occupancy
 # arithmetic, no kernel body): emitted by the contract headers but never trapped — the pack
 # roster's PORTED rule, applied at generation so no trap member shadows the definition.
-HOST_ARMED = {"ik2::k::attn_flash_splits", "ik2::k::attn_decode_mma_blocks", "ik2::k::attn_decode_mma_scratch"}
+HOST_ARMED = {"ik2::k::attn_flash_splits", "ik2::k::attn_decode_mma_blocks", "ik2::k::attn_decode_mma_scratch",
+              "ik2::k::cand_scratch", "ik2::k::enable_grouped_tensor_products"}
+# The contract names with a real Vulkan launcher in vulkan/src/ik2/kernels/ (ported+parity-green):
+# never trapped — the launcher lib sits BEFORE the stubs on the link (the per-kernel recipe, step 5).
+# Flip a name in here as its .comp lands and its parity test goes green.
+PORTED = {"ik2::k::to_f16", "ik2::k::decode_f16"}
 
 def ast_of(header):
     tu = tempfile.NamedTemporaryFile("w", suffix=".cpp", delete=False)
@@ -134,7 +139,8 @@ def main():
     # pack roster's undefined-filter law, applied by hand here: the link leaves none undefined).
     pack = [d for d in all_decls
             if d["qual"].startswith("ik2::k::") and "type" in d
-            and d["qual"] not in defined and d["qual"] not in HOST_ARMED]
+            and d["qual"] not in defined and d["qual"] not in HOST_ARMED
+            and d["qual"] not in PORTED]
     seen, uniq = set(), []
     for d in pack:
         if d["qual"] in seen: continue

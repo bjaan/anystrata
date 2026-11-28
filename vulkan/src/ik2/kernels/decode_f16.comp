@@ -1,0 +1,25 @@
+// ik2_decode_f16.comp — ik2::k::decode_f16 (src/ik2/ik2_kernels.cu:4417-4420):
+//   out[i] = f2h(decode_value(type, blocks, i)).
+// The CUDA build dispatches five specialized kernels (nvfp4/q8/iq/k fast paths + this scalar
+// one, ik2_kernels.cu:6063-6087); they produce the SAME values — Maya's split is throughput,
+// not arithmetic — so the Vulkan port routes every shape through the scalar body (one kernel,
+// zero-tolerance parity vs decode_host) and re-adds fast lanes as perf work, per format.
+// Two output elements per thread through one packed u32 (the ushort-std430 law).
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer BLOCKS { uint v[]; } ik2_blocks_v;
+layout(std430, binding = 1)           buffer OUT16 { uint v[]; } bo;
+
+layout(push_constant) uniform PC { uint type; uint n_total; } pc;
+
+#include "ik2_decode_value.glslh"
+
+void main() {
+    const uint i0 = gl_GlobalInvocationID.x * 2u;
+    if (i0 >= pc.n_total) return;
+    uint word = f16_rn_bits(decode_value(pc.type, i0));
+    if (i0 + 1u < pc.n_total) word |= f16_rn_bits(decode_value(pc.type, i0 + 1u)) << 16u;
+    bo.v[i0 >> 1u] = word;
+}

@@ -1,0 +1,187 @@
+// ik2_decode_value.glslh — the shared decode of one value from a run of ggml blocks,
+// transcribed element-for-element from src/ik2/ik2_kernels.cu:2007 (decode_value, the
+// __host__ __device__ body) — the same transcription host_decode.cpp carries for the CPU
+// reference. Included by ik2_decode_f16.comp / ik2_decode_f32.comp (glslc resolves relative
+// #include from the including file).
+//
+// RADV laws honored here:
+//  * no ushort/ubyte std430 (glslc): blocks are read as u32 words through byte_at();
+//  * contraction is per-expression: every arithmetic step of the CUDA source is marked
+//    `precise` so d*sc*val - mn*m keeps the CUDA evaluation order (the F32 parity is
+//    BITWISE against decode_host; a contracted fma would move the last bit);
+//  * f16 -> f32 through unpackHalf2x16 is exact (fp32 superset); f32 -> f16 uses the
+//    hand-written RNE encoder (packHalf2x16 truncates on RADV — quantize_q8_1 law).
+
+// byte_at / byte_at_s8 read ONE byte of the blocks buffer (ik2_blocks_v: the including .comp's
+// std430 array of uints — the ushort/ubyte-std430 law, PORT-NOTES).
+uint byte_at(uint j) {
+    return (ik2_blocks_v.v[j >> 2u] >> (8u * (j & 3u))) & 0xFFu;
+}
+
+int byte_at_s8(uint j) {
+    const uint b = byte_at(j);
+    return int(b) - int(b > 127u ? 256u : 0u);
+}
+
+// f32 -> f16 bits, round-to-nearest-even (CUDA __float2half_rn; the to_f16.comp twin).
+uint f16_rn_bits(float f) {
+    const uint b = floatBitsToUint(f);
+    const uint sign = (b >> 16u) & 0x8000u;
+    int exp = int((b >> 23u) & 0xFFu) - 127 + 15;
+    uint man = b & 0x7FFFFFu;
+    if (exp >= 31) return sign | 0x7C00u;                 // overflow -> infinity
+    if (exp <= 0) {                                       // subnormal/underflow: shift-and-round
+        man |= 0x800000u;
+        const uint sh = uint(1 - exp) + 13u;
+        uint h = (sh >= 32u) ? 0u : (man >> sh);
+        const uint rem = (sh >= 32u) ? 0u : (man & ((1u << sh) - 1u));
+        if (sh < 32u && (rem > (1u << (sh - 1u)) || (rem == (1u << (sh - 1u)) && (h & 1u) != 0u))) h++;
+        return sign | h;
+    }
+    uint hman = man >> 13u; uint rem = man & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hman & 1u) != 0u)) { hman++; if (hman == 0x400u) { hman = 0u; exp++; if (exp >= 31) return sign | 0x7C00u; } }
+    return sign | (uint(exp) << 10u) | hman;
+}
+
+// f16 bits -> f32, exact (CUDA host arm half_bits_to_float; unpackHalf2x16 is the same map).
+float half_bits_to_f(uint h) { return unpackHalf2x16(h & 0xFFFFu).x; }
+
+// ggml_ue4m3_to_fp32 (ik2_kernels.cu:1968), branchless bit-ops, verbatim.
+float ue4m3(uint x) {
+    const uint e = (x >> 3u) & 0xFu;
+    const uint m = x & 7u;
+    precise float norm_f = uintBitsToFloat(((e + 119u) << 23u) | (m << 20u));
+    precise float sub_f = float(m) * uintBitsToFloat(0x3A800000u);   // 2^-10 (GLSL has no hex float literals)
+    precise float v = (e == 0u) ? sub_f : norm_f;
+    return (x == 0x7Fu) ? 0.0 : v;
+}
+
+// the IQ3_XXS grid (256 u32) and the IQ4_NL values: the same tables ik2_iq_tables.h holds
+// for host_decode.cpp; the .spv carries its own copy (the CUDA build ships both images too).
+const uint iq3xxs_grid[256] = uint[256](
+    0x04040404, 0x04040414, 0x04040424, 0x04040c0c, 0x04040c1c, 0x04040c3e, 0x04041404, 0x04041414,
+    0x04041c0c, 0x04042414, 0x04043e1c, 0x04043e2c, 0x040c040c, 0x040c041c, 0x040c0c04, 0x040c0c14,
+    0x040c140c, 0x040c142c, 0x040c1c04, 0x040c1c14, 0x040c240c, 0x040c2c24, 0x040c3e04, 0x04140404,
+    0x04140414, 0x04140424, 0x04140c0c, 0x04141404, 0x04141414, 0x04141c0c, 0x04141c1c, 0x04141c3e,
+    0x04142c0c, 0x04142c3e, 0x04143e2c, 0x041c040c, 0x041c043e, 0x041c0c04, 0x041c0c14, 0x041c142c,
+    0x041c3e04, 0x04240c1c, 0x04241c3e, 0x04242424, 0x04242c3e, 0x04243e1c, 0x04243e2c, 0x042c040c,
+    0x042c043e, 0x042c1c14, 0x042c2c14, 0x04341c2c, 0x04343424, 0x043e0c04, 0x043e0c24, 0x043e0c34,
+    0x043e241c, 0x043e340c, 0x0c04040c, 0x0c04041c, 0x0c040c04, 0x0c040c14, 0x0c04140c, 0x0c04141c,
+    0x0c041c04, 0x0c041c14, 0x0c041c24, 0x0c04243e, 0x0c042c04, 0x0c0c0404, 0x0c0c0414, 0x0c0c0c0c,
+    0x0c0c1404, 0x0c0c1414, 0x0c14040c, 0x0c14041c, 0x0c140c04, 0x0c140c14, 0x0c14140c, 0x0c141c04,
+    0x0c143e14, 0x0c1c0404, 0x0c1c0414, 0x0c1c1404, 0x0c1c1c0c, 0x0c1c2434, 0x0c1c3434, 0x0c24040c,
+    0x0c24042c, 0x0c242c04, 0x0c2c1404, 0x0c2c1424, 0x0c2c2434, 0x0c2c3e0c, 0x0c34042c, 0x0c3e1414,
+    0x0c3e2404, 0x14040404, 0x14040414, 0x14040c0c, 0x14040c1c, 0x14041404, 0x14041414, 0x14041434,
+    0x14041c0c, 0x14042414, 0x140c040c, 0x140c041c, 0x140c042c, 0x140c0c04, 0x140c0c14, 0x140c140c,
+    0x140c1c04, 0x140c341c, 0x140c343e, 0x140c3e04, 0x14140404, 0x14140414, 0x14140c0c, 0x14140c3e,
+    0x14141404, 0x14141414, 0x14141c3e, 0x14142404, 0x14142c2c, 0x141c040c, 0x141c0c04, 0x141c0c24,
+    0x141c3e04, 0x141c3e24, 0x14241c2c, 0x14242c1c, 0x142c041c, 0x142c143e, 0x142c240c, 0x142c3e24,
+    0x143e040c, 0x143e041c, 0x143e0c34, 0x143e242c, 0x1c04040c, 0x1c040c04, 0x1c040c14, 0x1c04140c,
+    0x1c04141c, 0x1c042c04, 0x1c04342c, 0x1c043e14, 0x1c0c0404, 0x1c0c0414, 0x1c0c1404, 0x1c0c1c0c,
+    0x1c0c2424, 0x1c0c2434, 0x1c14040c, 0x1c14041c, 0x1c140c04, 0x1c14142c, 0x1c142c14, 0x1c143e14,
+    0x1c1c0c0c, 0x1c1c1c1c, 0x1c241c04, 0x1c24243e, 0x1c243e14, 0x1c2c0404, 0x1c2c0434, 0x1c2c1414,
+    0x1c2c2c2c, 0x1c340c24, 0x1c341c34, 0x1c34341c, 0x1c3e1c1c, 0x1c3e3404, 0x24040424, 0x24040c3e,
+    0x24041c2c, 0x24041c3e, 0x24042c1c, 0x24042c3e, 0x240c3e24, 0x24141404, 0x24141c3e, 0x24142404,
+    0x24143404, 0x24143434, 0x241c043e, 0x241c242c, 0x24240424, 0x24242c0c, 0x24243424, 0x242c142c,
+    0x242c241c, 0x242c3e04, 0x243e042c, 0x243e0c04, 0x243e0c14, 0x243e1c04, 0x2c040c14, 0x2c04240c,
+    0x2c043e04, 0x2c0c0404, 0x2c0c0434, 0x2c0c1434, 0x2c0c2c2c, 0x2c140c24, 0x2c141c14, 0x2c143e14,
+    0x2c1c0414, 0x2c1c2c1c, 0x2c240c04, 0x2c24141c, 0x2c24143e, 0x2c243e14, 0x2c2c0414, 0x2c2c1c0c,
+    0x2c342c04, 0x2c3e1424, 0x2c3e2414, 0x34041424, 0x34042424, 0x34042434, 0x34043424, 0x340c140c,
+    0x340c340c, 0x34140c3e, 0x34143424, 0x341c1c04, 0x341c1c34, 0x34242424, 0x342c042c, 0x342c2c14,
+    0x34341c1c, 0x343e041c, 0x343e140c, 0x3e04041c, 0x3e04042c, 0x3e04043e, 0x3e040c04, 0x3e041c14,
+    0x3e042c14, 0x3e0c1434, 0x3e0c2404, 0x3e140c14, 0x3e14242c, 0x3e142c14, 0x3e1c0404, 0x3e1c0c2c,
+    0x3e1c1c1c, 0x3e1c3404, 0x3e24140c, 0x3e24240c, 0x3e2c0404, 0x3e2c0414, 0x3e2c1424, 0x3e341c04);
+const int iq4nl[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+
+// ik_signs8 host arm (ik2_kernels.cu:1996: parity by folding).
+uint iq_signs8(uint s7) {
+    uint p = s7 ^ (s7 >> 4u);
+    p ^= p >> 2u;
+    p ^= p >> 1u;
+    return s7 | ((p & 1u) << 7u);
+}
+
+// the ik2 ggml type ids (ik2_kernels.cuh:407).
+const uint kQ8_0 = 8u, kQ5_K = 13u, kQ6_K = 14u, kIQ3_XXS = 18u, kIQ4_XS = 23u, kNVFP4 = 40u;
+
+// decode_value (ik2_kernels.cu:2007) with every step marked precise: the CUDA host
+// reference (host_decode.cpp) evaluates the same expression tree without contraction.
+float decode_value(uint type, uint v) {
+    if (type == kNVFP4) {
+        const int kv[16] = int[16](0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+        const uint b0 = (v / 64u) * 36u;
+        const uint i = v % 64u, sb = i / 16u, j = i % 16u;
+        const uint byte = byte_at(b0 + 4u + sb * 8u + (j & 7u));
+        const uint nib = j < 8u ? (byte & 0xFu) : (byte >> 4u);
+        precise float res = float(kv[int(nib)]) * ue4m3(byte_at(b0 + sb));
+        return res;
+    }
+    if (type == kQ8_0) {
+        const uint b0 = (v / 32u) * 34u;
+        precise float d = half_bits_to_f(byte_at(b0) | (byte_at(b0 + 1u) << 8u));
+        precise float res = d * float(byte_at_s8(b0 + 2u + v % 32u));
+        return res;
+    }
+    if (type == kQ6_K) {   // ql [128], qh [64], scales int8 [16], d
+        const uint b0 = (v / 256u) * 210u;
+        const uint i = v % 256u, n = i / 128u, lq = i % 128u, qd = lq / 32u, l = lq % 32u;
+        const uint ql0 = b0 + n * 64u;
+        const uint qh0 = b0 + 128u + n * 32u;
+        const uint sc0 = b0 + 192u + n * 8u;
+        precise float d = half_bits_to_f(byte_at(b0 + 208u) | (byte_at(b0 + 209u) << 8u));
+        const uint lo = byte_at(ql0 + l + ((qd & 1u) != 0u ? 32u : 0u));
+        const uint nib = qd >= 2u ? (lo >> 4u) : (lo & 0xFu);
+        const uint qh = byte_at(qh0 + l);
+        // CUDA: (int8_t)(nib | (((qh[l] >> (2*qd)) & 3) << 4)) - 32 — the OR lands in the low
+        // byte (nib < 16, the shifted pair < 48), and the (int8_t) cast wraps >= 128.
+        const uint joined = nib | (((qh >> (2u * qd)) & 3u) << 4u);
+        const int q8 = int(joined) - int(joined > 127u ? 256u : 0u);
+        precise float res = d * float(byte_at_s8(sc0 + l / 16u + 2u * qd)) * float(q8 - 32);
+        return res;
+    }
+    if (type == kIQ3_XXS) {   // d, qs [64] grid indices, [8] u32 scale + 4 x 7 sign bits
+        const uint b0 = (v / 256u) * 98u;
+        const uint i = v % 256u, ib32 = i / 32u, l = (i % 32u) / 8u, j = i % 8u;
+        precise float d = half_bits_to_f(byte_at(b0) | (byte_at(b0 + 1u) << 8u));
+        const uint q0 = b0 + 2u + 64u + 4u * ib32;
+        const uint aux = byte_at(q0) | (byte_at(q0 + 1u) << 8u) | (byte_at(q0 + 2u) << 16u) | (byte_at(q0 + 3u) << 24u);
+        precise float db = d * (0.5 + float(aux >> 28u)) * 0.5;
+        const uint signs = iq_signs8((aux >> (7u * l)) & 127u);
+        const uint g = iq3xxs_grid[byte_at(b0 + 2u + 8u * ib32 + 2u * l + (j >> 2u)) & 0xFFu];
+        precise float w = float((g >> (8u * (j & 3u))) & 0xFFu);
+        precise float res = db * w * (((signs >> j) & 1u) != 0u ? -1.0 : 1.0);
+        return res;
+    }
+    if (type == kIQ4_XS) {   // d, scales_h, scales_l [4], qs [128]
+        const uint b0 = (v / 256u) * 136u;
+        const uint i = v % 256u, ib = i / 32u, j = i % 32u;
+        precise float d = half_bits_to_f(byte_at(b0) | (byte_at(b0 + 1u) << 8u));
+        const uint sh = byte_at(b0 + 2u) | (byte_at(b0 + 3u) << 8u);
+        const int ls = int((byte_at(b0 + 4u + ib / 2u) >> (4u * (ib % 2u))) & 0xFu) |
+                       int(((sh >> (2u * ib)) & 3u) << 4u);
+        const uint q = byte_at(b0 + 8u + 16u * ib + (j & 15u));
+        precise float res = d * float(ls - 32) * float(iq4nl[int(j < 16u ? (q & 0xFu) : (q >> 4u))]);
+        return res;
+    }
+    if (type == kQ5_K) {   // d, dmin, scales [12], qh [32], qs [128]
+        const uint b0 = (v / 256u) * 176u;
+        const uint i = v % 256u, j64 = i / 64u, hh = (i % 64u) / 32u, l = i % 32u;
+        precise float d = half_bits_to_f(byte_at(b0) | (byte_at(b0 + 1u) << 8u));
+        precise float mn = half_bits_to_f(byte_at(b0 + 2u) | (byte_at(b0 + 3u) << 8u));
+        const uint q0 = b0 + 4u;
+        const uint is = 2u * j64 + hh;
+        int sc, m;
+        if (is < 4u) {
+            sc = int(byte_at(q0 + is) & 63u); m = int(byte_at(q0 + is + 4u) & 63u);
+        } else {
+            sc = int(byte_at(q0 + is + 4u) & 0xFu) | int((byte_at(q0 + is - 4u) >> 6u) << 4u);
+            m  = int(byte_at(q0 + is + 4u) >> 4u) | int((byte_at(q0 + is) >> 6u) << 4u);
+        }
+        const uint lo = byte_at(b0 + 48u + 32u * j64 + l);
+        const uint hb = (byte_at(b0 + 16u + l) >> (2u * j64 + hh)) & 1u;
+        const int val = int(hh != 0u ? (lo >> 4u) : (lo & 0xFu)) + int(hb != 0u ? 16u : 0u);
+        precise float res = d * float(sc) * float(val) - mn * float(m);
+        return res;
+    }
+    return 0.0;
+}

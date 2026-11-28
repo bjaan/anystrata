@@ -28,6 +28,8 @@ constexpr int kWaNW = 4;    // :1372 warps a decode-mma block (128 threads)
 constexpr int kDecodeMmaOcc = 4;
 }  // namespace
 
+bool g_grouped_tensor_products = false;   // ik2_kernels.cu's `grouped_tensor_products` global
+
 // ik2_kernels.cu:5284, verbatim arithmetic (n_sm comes from the real device probe now).
 int attn_flash_splits(int Tq, int H, int nk, int n_sm) {
     const int blocks = (Tq + 16 * kFaNW - 1) / (16 * kFaNW) * H;
@@ -45,5 +47,16 @@ int attn_decode_mma_blocks(int Hkv) {
 
 // ik2_kernels.cu:6004, verbatim.
 size_t attn_decode_mma_scratch(int H, int n_split) { return (size_t) n_split * kWaNW * H * (kFaD + 2); }
+
+// ik2_kernels.cu:5436, verbatim (kCandPer :5435 = 8192 values a histogram block, kCandBins :1891 = 1024).
+size_t cand_scratch(int n) { return (size_t) ((n + 8191) / 8192) * 1024; }
+
+// ik2_kernels.cu: the setter of the grouped-tensor-product gate. The flag's only consumers are
+// the grouped mma launchers (CUDA tensor cores); on this backend those launches land on their
+// named traps, so storing the flag verbatim is the complete honest arm — the engine's config
+// bookkeeping stays intact and the demand order (which kernel the engine tries to launch) is
+// unchanged by the arm.
+void enable_grouped_tensor_products(bool enabled) { g_grouped_tensor_products = enabled; }
+bool grouped_tensor_products_enabled() { return g_grouped_tensor_products; }
 
 }  // namespace ik2::k

@@ -1054,12 +1054,34 @@ target_link_libraries(anystrata-pack-vk PRIVATE
 # ik2_cpu_deep.cpp compile with the root build's exact ISA flags (the IK2_HOST_AVX2 shape).
 # The bar for this rung is the pack's: the binary LINKS and halts at the first DEMANDED kernel,
 # named. The traps are the roster; the halt point advancing is the progress.
+# The ported ik2 kernels (the strata_vk_kernel rule's shape; the launcher needs the engine's
+# header dir, so its include is extended after the call). One lib per kernel, all BEFORE the
+# stubs on the link: a real launcher wins, an unported name lands on its trap by name.
+strata_vk_kernel(ik2_to_f16 SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/ik2/kernels COMP to_f16.comp
+                 LAUNCHER src/ik2/kernels/to_f16_vk.cpp)
+strata_vk_kernel(ik2_decode_f16 SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/ik2/kernels COMP decode_f16.comp
+                 LAUNCHER src/ik2/kernels/decode_f16_vk.cpp)
+foreach(_k ik2_to_f16 ik2_decode_f16)
+  target_include_directories(strata_vk_kernel_${_k} PUBLIC ${STRATA_ROOT}/src/ik2
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/vulkan_compat)   # ik2_kernels.cuh includes <cuda_runtime.h>
+endforeach()
+
 add_library(strata_vk_ik2_stubs STATIC
   src/ik2/stubs_gen.cpp src/ik2/host_decode.cpp src/ik2/host_queries.cpp)
 target_include_directories(strata_vk_ik2_stubs PUBLIC
   ${STRATA_ROOT}/include ${STRATA_ROOT}/src/ik2 ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/vulkan_compat)
 target_link_libraries(strata_vk_ik2_stubs PUBLIC strata_vk_runtime)
+
+# Phase 7.4: the ik2 decode parity suite (tests/ik2_kernels_test.cu's decode leg ported to the
+# vk contract: bit-for-bit vs decode_host + the SSE2 RNE round — the same instruction CUDA's
+# __float2half_rn emits on x86-64, so the bound is exactness, not tolerance).
+add_executable(ik2_decode_f16_vk_parity src/tests/ik2_decode_f16_vk_parity.cpp)
+target_include_directories(ik2_decode_f16_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(ik2_decode_f16_vk_parity PRIVATE -mf16c)
+target_link_libraries(ik2_decode_f16_vk_parity PRIVATE strata_vk_kernel_ik2_decode_f16 strata_vk_runtime strata_vk_compat
+  strata_vk_ik2_stubs)   # host_decode.o: the block tables + the decode_host reference (link tail: no trap object gets pulled)
+add_test(NAME ik2_decode_f16_vk_parity COMMAND ik2_decode_f16_vk_parity --selftest)
 
 add_executable(anystrata-gguf-ik2-vk
   src/ik2/main_vk.cpp
@@ -1077,7 +1099,8 @@ if(OpenMP_CXX_FOUND)
 endif()
 target_link_libraries(anystrata-gguf-ik2-vk PRIVATE
   strata_vk_blas                              # the cublas seam: ik2's GemmEx/Sgemm/Sgemv sites
-  strata_vk_ik2_stubs                         # the ik2 contract roster (109 traps)
+  strata_vk_kernel_ik2_decode_f16 strata_vk_kernel_ik2_to_f16   # ported kernels: before the stubs, the launcher wins
+  strata_vk_ik2_stubs                         # the ik2 contract roster (traps by name)
   ${VK_POLY_ENGINE_LIBS}                      # the runtime + core libs the engine reuses
   strata_vk_compat strata_vk_stubs            # global stubs last: the link tail
   Threads::Threads)
