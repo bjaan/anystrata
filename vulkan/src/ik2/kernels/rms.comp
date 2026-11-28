@@ -1,0 +1,105 @@
+// ik2_rms.comp — ik2::k::rms (src/ik2/ik2_kernels.cu:173-208 rms_impl_kernel<false,true> +
+// the launcher at :2010): y[row][d] = x[row][d] * rsqrtf(sum(x^2)/D + eps) * (w ? w[d] : 1).
+// One block a row, 256 threads (kBlk), the vec4 arm only: every engine row is D % 4 == 0
+// (4608, 128) and the arena is word-aligned (the launcher refuses anything else by name).
+// The CUDA accumulation order is transcribed, not approximated: per-thread float4 partials
+// (v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w, sequential within the thread, strided d4 += 256),
+// then the halving shared-memory tree (bsum, :157) — the same sequence of adds the CUDA
+// kernel performs, so the sum differs from the double reference only by rsqrtf's own
+// approximation (the in-tree bound, 2e-5, is the CUDA test's; the tree order is exact).
+// rsqrtf: CUDA's fast intrinsic vs RADV inverseSqrt — both approximate, the tolerance is
+// theirs; every other step rides the same float ops.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer X  { float v[]; } bx;
+layout(std430, binding = 1) readonly buffer W  { float v[]; } bw;   // dummy when has_w = 0
+layout(std430, binding = 2)           buffer Y  { float v[]; } by;   // the f32 output (dummy when write_f32 = 0)
+layout(std430, binding = 3)           buffer Y16 { uint v[]; } bo16; // the f16 output: packed words (dummy when write_f16 = 0)
+
+layout(push_constant) uniform PC { uint D; float eps; uint has_w; uint flags; } pc;   // flags: 1 write_f32, 2 write_f16
+
+shared float sh[256];
+
+// f32 -> f16 bits, round-to-nearest-even (the to_f16.comp / quantize_q8_1.comp encoder, CUDA
+// __float2half_rn; kept local so this kernel binds no decode tables).
+uint f16_rn_bits(float f) {
+    const uint b = floatBitsToUint(f);
+    const uint sign = (b >> 16u) & 0x8000u;
+    int exp = int((b >> 23u) & 0xFFu) - 127 + 15;
+    uint man = b & 0x7FFFFFu;
+    if (exp >= 31) return sign | 0x7C00u;
+    if (exp <= 0) {
+        man |= 0x800000u;
+        const uint sh2 = uint(1 - exp) + 13u;
+        uint h = (sh2 >= 32u) ? 0u : (man >> sh2);
+        const uint rem = (sh2 >= 32u) ? 0u : (man & ((1u << sh2) - 1u));
+        if (sh2 < 32u && (rem > (1u << (sh2 - 1u)) || (rem == (1u << (sh2 - 1u)) && (h & 1u) != 0u))) h++;
+        return sign | h;
+    }
+    uint hman = man >> 13u; uint rem = man & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hman & 1u) != 0u)) { hman++; if (hman == 0x400u) { hman = 0u; exp++; if (exp >= 31) return sign | 0x7C00u; } }
+    return sign | (uint(exp) << 10u) | hman;
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.x;
+    const uint D = pc.D, n4 = D >> 2u;
+    const uint base = row * D;
+
+    float a = 0.0;
+    for (uint d4 = t; d4 < n4; d4 += 256u) {
+        const uint o = base + d4 * 4u;
+        precise float vx = bx.v[o], vy = bx.v[o + 1u], vz = bx.v[o + 2u], vw = bx.v[o + 3u];
+        // CUDA folds the float4 square left-to-right: ((xx + yy) + zz) + ww — transcribe the
+        // same sequence (pair-folding is a different rounding; the tree order is the contract).
+        precise float p = vx * vx + vy * vy;
+        precise float q = p + vz * vz;
+        precise float s = q + vw * vw;
+        a += s;
+    }
+    sh[t] = a;
+    barrier();
+    for (uint o = 128u; o > 0u; o >>= 1u) {
+        if (t < o) { precise float s = sh[t] + sh[t + o]; sh[t] = s; }
+        barrier();
+    }
+    const float total = sh[0];
+    barrier();
+
+    precise float m = total / float(D) + pc.eps;      // CUDA: bsum(a,sh) / (float) D + eps
+    // CUDA: rsqrtf (approximate, ~2 ulp). GLSL's inverse-square-root here has no float overload
+    // in this glslc (measured); the poly rms_norm.comp precedent is 1.0 / sqrt(m) — correctly
+    // rounded, strictly closer to the double reference than rsqrtf, and inside the same 2e-5
+    // band the CUDA test asserts. The tree ORDER above is the contract; this is one op's
+    // approximation, recorded like the other driver laws.
+    const float rs = 1.0 / sqrt(m);
+    for (uint d4 = t; d4 < n4; d4 += 256u) {
+        const uint o = base + d4 * 4u;
+        const float vx = bx.v[o], vy = bx.v[o + 1u], vz = bx.v[o + 2u], vw = bx.v[o + 3u];
+        const float wx = pc.has_w != 0u ? bw.v[d4 * 4u]     : 1.0;
+        const float wy = pc.has_w != 0u ? bw.v[d4 * 4u + 1u] : 1.0;
+        const float wz = pc.has_w != 0u ? bw.v[d4 * 4u + 2u] : 1.0;
+        const float ww = pc.has_w != 0u ? bw.v[d4 * 4u + 3u] : 1.0;
+        // CUDA: r0 = v.x * rs * ww.x — left-to-right, no contraction across the two multiplies
+        precise float r0 = vx * rs; precise float r1 = vy * rs;
+        precise float r2 = vz * rs; precise float r3 = vw * rs;
+        const float r1w = r1 * wy, r2w = r2 * wz, r3w = r3 * ww;
+        const float r0w = r0 * wx;
+        if ((pc.flags & 1u) != 0u) {
+            by.v[o]      = r0w;
+            by.v[o + 1u] = r1w;
+            by.v[o + 2u] = r2w;
+            by.v[o + 3u] = r3w;
+        }
+        if ((pc.flags & 2u) != 0u) {
+            // CUDA f2_to_u32 = __float22half2_rn: both halves RNE (the f16_rn_bits law;
+            // packHalf2x16 truncates on RADV — hand-encode, to_f16.comp's twin)
+            const uint o2 = (base + d4 * 4u) >> 1u;   // CUDA: y16r = y16 + row * D, uint2 index d4
+            bo16.v[o2]     = f16_rn_bits(r0w) | (f16_rn_bits(r1w) << 16u);
+            bo16.v[o2 + 1u] = f16_rn_bits(r2w) | (f16_rn_bits(r3w) << 16u);
+        }
+    }
+}

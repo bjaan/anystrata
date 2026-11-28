@@ -56,7 +56,7 @@ HOST_ARMED = {"ik2::k::attn_flash_splits", "ik2::k::attn_decode_mma_blocks", "ik
 # The contract names with a real Vulkan launcher in vulkan/src/ik2/kernels/ (ported+parity-green):
 # never trapped — the launcher lib sits BEFORE the stubs on the link (the per-kernel recipe, step 5).
 # Flip a name in here as its .comp lands and its parity test goes green.
-PORTED = {"ik2::k::to_f16", "ik2::k::decode_f16"}
+PORTED = {"ik2::k::to_f16", "ik2::k::decode_f16", "ik2::k::rms", "ik2::k::rms_f16"}
 
 def ast_of(header):
     tu = tempfile.NamedTemporaryFile("w", suffix=".cpp", delete=False)
