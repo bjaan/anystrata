@@ -1069,9 +1069,11 @@ strata_vk_kernel(ik2_conv4 SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/ik2/kernels C
                  LAUNCHER src/ik2/kernels/conv4_vk.cpp)
 strata_vk_kernel(ik2_prep_qkv_r_f16 SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/ik2/kernels COMP prep_qkv_r_f16.comp
                  LAUNCHER src/ik2/kernels/prep_qkv_r_vk.cpp)
+strata_vk_kernel(ik2_attn_multi_f16 SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/ik2/kernels COMP attn_multi_f16.comp
+                 LAUNCHER src/ik2/kernels/attn_multi_vk.cpp)
 strata_vk_kernel(ik2_rms_f16 SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/ik2/kernels COMP rms.comp
                  LAUNCHER src/ik2/kernels/rms_f16_vk.cpp)
-foreach(_k ik2_to_f16 ik2_decode_f16 ik2_rms ik2_rms_f16 ik2_conv4 ik2_prep_qkv_r_f16)
+foreach(_k ik2_to_f16 ik2_decode_f16 ik2_rms ik2_rms_f16 ik2_conv4 ik2_prep_qkv_r_f16 ik2_attn_multi_f16)
   target_include_directories(strata_vk_kernel_${_k} PUBLIC ${STRATA_ROOT}/src/ik2
     ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/vulkan_compat)   # ik2_kernels.cuh includes <cuda_runtime.h>
 endforeach()
@@ -1108,6 +1110,12 @@ target_compile_options(ik2_prep_qkv_r_f16_vk_parity PRIVATE -mf16c)
 target_link_libraries(ik2_prep_qkv_r_f16_vk_parity PRIVATE strata_vk_kernel_ik2_prep_qkv_r_f16 strata_vk_runtime strata_vk_compat)
 add_test(NAME ik2_prep_qkv_r_f16_vk_parity COMMAND ik2_prep_qkv_r_f16_vk_parity)
 
+add_executable(ik2_attn_multi_f16_vk_parity src/tests/ik2_attn_multi_f16_vk_parity.cpp)
+target_include_directories(ik2_attn_multi_f16_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(ik2_attn_multi_f16_vk_parity PRIVATE -mf16c)
+target_link_libraries(ik2_attn_multi_f16_vk_parity PRIVATE strata_vk_kernel_ik2_attn_multi_f16 strata_vk_runtime strata_vk_compat)
+add_test(NAME ik2_attn_multi_f16_vk_parity COMMAND ik2_attn_multi_f16_vk_parity)
+
 add_executable(ik2_rms_vk_parity src/tests/ik2_rms_vk_parity.cpp)
 target_include_directories(ik2_rms_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(ik2_rms_vk_parity PRIVATE -mf16c)   # the SSE2 RNE reference (the decode parity precedent)
@@ -1131,7 +1139,7 @@ if(OpenMP_CXX_FOUND)
 endif()
 target_link_libraries(anystrata-gguf-ik2-vk PRIVATE
   strata_vk_blas                              # the cublas seam: ik2's GemmEx/Sgemm/Sgemv sites
-  strata_vk_kernel_ik2_rms strata_vk_kernel_ik2_rms_f16 strata_vk_kernel_ik2_unpack_segments strata_vk_kernel_ik2_conv4 strata_vk_kernel_ik2_prep_qkv_r_f16 strata_vk_kernel_ik2_decode_f16 strata_vk_kernel_ik2_to_f16   # ported kernels: before the stubs, the launcher wins
+  strata_vk_kernel_ik2_rms strata_vk_kernel_ik2_rms_f16 strata_vk_kernel_ik2_unpack_segments strata_vk_kernel_ik2_conv4 strata_vk_kernel_ik2_prep_qkv_r_f16 strata_vk_kernel_ik2_attn_multi_f16 strata_vk_kernel_ik2_decode_f16 strata_vk_kernel_ik2_to_f16   # ported kernels: before the stubs, the launcher wins
   strata_vk_ik2_stubs                         # the ik2 contract roster (traps by name)
   ${VK_POLY_ENGINE_LIBS}                      # the runtime + core libs the engine reuses
   strata_vk_compat strata_vk_stubs            # global stubs last: the link tail

@@ -1,0 +1,221 @@
+// ik2_attn_multi_f16.comp — the two kernels of attn_multi_impl<uint16_t> of
+// src/ik2/ik2_kernels.cu:3520-3616 (attn_flash_range :3521 + attn_split_kernel :3568 +
+// attn_combine_kernel :3601), one .comp, arm selected by push flag, launched twice by
+// ik2_attn_multi_vk.cpp exactly as the CUDA launcher sequences its two launches.
+//
+// Split (arm 0), one workgroup of 128 = 4 warps a (h, p, qi): warp w takes keys j = j0+w,
+// += 4 across its range; each lane holds 4 head dims (lane*4). The score fold transcribes
+// CUDA's: a = q4.x*k4.x + ... + q4.w*k4.w (nvcc contracts to a left fma chain — GLSL's
+// default is NO contraction, so the products+adds here are written as the explicit fma
+// chain nvcc emits), l = wsum(a) * qk_scale with wsum the xor butterfly 16,8,4,2,1 (the
+// CUDA __shfl_xor order exactly), the relative bias b = r_lane * proj[dist*d_rel+lane]
+// (0 past d_rel) then l += wsum(b). Online softmax per warp: m_new = max(m_w,l);
+// alpha = (m_w == -inf ? 0 : exp(m_w - m_new)); beta = exp(l - m_new); s = s*alpha + beta;
+// o_i = o_i*alpha + v4_i*beta (CUDA's order; fma contraction inside the band — the
+// parity runs vs the double reference at the CUDA test's own bound).
+// Then the 4 warps merge through shared (sm_m/sm_s/sm_o), part[(qi*H+h)*P+p][0]=M,
+// [1]=sum, [2+tid]=o.
+// Combine (arm 1), one workgroup of 128 a (h, qi): M = max(sink, all part maxima);
+// den = exp(sink-M) + sum(part.sum_p * exp(M_p-M)); o = sum(part.o_p * exp(...));
+// out = (o/den) * v_inv.
+//
+// f16 KV rows: the ushort-std430 law — words, unpackHalf2x16 (exact). force_subgroup32:
+// the CUDA warps are 32 lanes (PORT-NOTES subgroup law). exp() vs CUDA expf: RADV's exp
+// is a few ulp; the double-reference band absorbs it (the tree's measured float law).
+#version 450
+
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0)  readonly buffer Q    { float v[]; } bq;
+layout(std430, binding = 1)  readonly buffer R    { float v[]; } br;
+layout(std430, binding = 2)  readonly buffer KC   { uint  v[]; } bkc;   // f16 pairs
+layout(std430, binding = 3)  readonly buffer VC   { uint  v[]; } bvc;   // f16 pairs
+layout(std430, binding = 4)  readonly buffer PROJ { float v[]; } bpr;
+layout(std430, binding = 5)           buffer PART { float v[]; } bpp;   // split writes, combine reads
+layout(std430, binding = 6)  readonly buffer SINK { float v[]; } bsk;   // dummy on arm 0
+layout(std430, binding = 7)           buffer OUT  { float v[]; } bo;    // dummy on arm 0
+
+layout(push_constant) uniform PC {
+    uint arm;                       // 0 split, 1 combine
+    uint H, Hkv, P, nq;
+    uint kv_cap, k0, nk, qpos0;
+    float qk_scale;
+    uint d_rel, extent, window;
+    float v_inv;
+} pc;
+
+#include "ik2_fp.glslh"
+
+// CUDA's NEG_INF (the softmax's no-key-yet sentinel): GLSL has no literal; the bit pattern.
+const float NEG_INF = -uintBitsToFloat(0x7F800000u);
+
+shared float sm_m[4];
+shared float sm_s[4];
+shared float sm_o[4 * 128];
+
+float wsum32(float v) {
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint wg = gl_WorkGroupID.x;
+    const uint KD = pc.Hkv * 128u;
+
+    if (pc.arm == 2u) {                                   // attn_decode_kernel: grid(H), P==1
+        // one token, one launch: attn_flash_range over the whole key window, then the sink
+        // merged directly into the warp merge (ik2_kernels.cu:3634-3656).
+        const uint h = wg, g = h / (pc.H / pc.Hkv);
+        const uint lane2 = tid & 31u, warp2 = tid >> 5u;
+        const uint qh2 = h * 128u, rh2 = h * pc.d_rel, o42 = lane2 * 4u;
+        const float q0 = bq.v[qh2 + o42], q1 = bq.v[qh2 + o42 + 1u], q2 = bq.v[qh2 + o42 + 2u], q3 = bq.v[qh2 + o42 + 3u];
+        const float r_lane2 = lane2 < pc.d_rel ? br.v[rh2 + lane2] : 0.0;
+        float m_w2 = NEG_INF, s_w2 = 0.0;
+        float ow0 = 0.0, ow1 = 0.0, ow2 = 0.0, ow3 = 0.0;
+        for (uint j = warp2; j < pc.nk; j += 4u) {
+            const uint pos = pc.k0 + j;
+            const int dist = int(pc.qpos0) - int(pos);
+            if (dist < 0 || dist >= int(pc.window)) continue;
+            const uint slot = pc.kv_cap > 0u ? pos % pc.kv_cap : pos;
+            const uint hoffw = (slot * KD + g * 128u + o42) >> 1u;
+            const vec2 k01 = unpackHalf2x16(bkc.v[hoffw]);
+            const vec2 k23 = unpackHalf2x16(bkc.v[hoffw + 1u]);
+            float a = fma(q0, k01.x, fma(q1, k01.y, fma(q2, k23.x, q3 * k23.y)));
+            float l = wsum32(a) * pc.qk_scale;
+            if (uint(dist) < pc.extent) {
+                const float b = lane2 < pc.d_rel ? r_lane2 * bpr.v[uint(dist) * pc.d_rel + lane2] : 0.0;
+                precise float l2 = l + wsum32(b);
+                l = l2;
+            }
+            if (l > NEG_INF) {
+                const vec2 v01 = unpackHalf2x16(bvc.v[hoffw]);
+                const vec2 v23 = unpackHalf2x16(bvc.v[hoffw + 1u]);
+                const float m_new = max(m_w2, l);
+                const float alpha = m_w2 == NEG_INF ? 0.0 : exp(m_w2 - m_new);
+                const float beta = exp(l - m_new);
+                m_w2 = m_new;
+                precise float s2 = s_w2 * alpha + beta; s_w2 = s2;
+                precise float b0 = ow0 * alpha + v01.x * beta; ow0 = b0;
+                precise float b1 = ow1 * alpha + v01.y * beta; ow1 = b1;
+                precise float b2 = ow2 * alpha + v23.x * beta; ow2 = b2;
+                precise float b3 = ow3 * alpha + v23.y * beta; ow3 = b3;
+            }
+        }
+        if (lane2 == 0u) { sm_m[warp2] = m_w2; sm_s[warp2] = s_w2; }
+        sm_o[warp2 * 128u + o42] = ow0;
+        sm_o[warp2 * 128u + o42 + 1u] = ow1;
+        sm_o[warp2 * 128u + o42 + 2u] = ow2;
+        sm_o[warp2 * 128u + o42 + 3u] = ow3;
+        barrier();
+        const float sk2 = bsk.v[h];
+        const float M2 = max(sk2, max(max(sm_m[0], sm_m[1]), max(sm_m[2], sm_m[3])));
+        float den2 = exp(sk2 - M2), o2 = 0.0;
+        for (uint w = 0u; w < 4u; ++w) {
+            if (sm_m[w] == NEG_INF) continue;
+            const float f = exp(sm_m[w] - M2);
+            precise float d3 = den2 + sm_s[w] * f; den2 = d3;
+            precise float o3 = o2 + sm_o[w * 128u + tid] * f; o2 = o3;
+        }
+        bo.v[h * 128u + tid] = (o2 / den2) * pc.v_inv;
+        return;
+    }
+
+    if (pc.arm == 1u) {                                   // attn_combine_kernel: grid(H, nq)
+        const uint h = wg % pc.H, qi = wg / pc.H;
+        if (qi >= pc.nq) return;
+        const uint pbase = (qi * pc.H + h) * pc.P * 130u;
+        const float sk = bsk.v[qi * pc.H + h];
+        float M = sk;
+        for (uint p = 0u; p < pc.P; ++p) M = max(M, bpp.v[pbase + p * 130u]);
+        float den = exp(sk - M), o = 0.0;
+        for (uint p = 0u; p < pc.P; ++p) {
+            const float mp = bpp.v[pbase + p * 130u];
+            if (mp == NEG_INF) continue;
+            const float f = exp(mp - M);
+            precise float d2 = den + bpp.v[pbase + p * 130u + 1u] * f;   // CUDA: den += pp[1]*f
+            den = d2;
+            precise float o2 = o + bpp.v[pbase + p * 130u + 2u + tid] * f;
+            o = o2;
+        }
+        bo.v[(qi * pc.H + h) * 128u + tid] = (o / den) * pc.v_inv;
+        return;
+    }
+
+    // attn_split_kernel: grid(H, P, nq) flattened h + H*(p + P*qi)
+    const uint h = wg % pc.H;
+    const uint p = (wg / pc.H) % pc.P;
+    const uint qi = wg / (pc.H * pc.P);
+    if (qi >= pc.nq) return;
+    const uint g = h / (pc.H / pc.Hkv);
+    const uint lane = tid & 31u, warp = tid >> 5u;
+    const uint len = (pc.nk + pc.P - 1u) / pc.P;
+    const uint j0 = p * len, j1 = min(pc.nk, j0 + len);
+    const uint qpos = pc.qpos0 + qi;
+    const uint qh = (qi * pc.H + h) * 128u, rh = (qi * pc.H + h) * pc.d_rel;
+    const uint o4 = lane * 4u;
+    const float q0 = bq.v[qh + o4], q1 = bq.v[qh + o4 + 1u], q2 = bq.v[qh + o4 + 2u], q3 = bq.v[qh + o4 + 3u];
+    const float r_lane = lane < pc.d_rel ? br.v[rh + lane] : 0.0;
+
+    float m_w = NEG_INF, s_w = 0.0;
+    float ow0 = 0.0, ow1 = 0.0, ow2 = 0.0, ow3 = 0.0;
+    for (uint j = j0 + warp; j < j1; j += 4u) {
+        const uint pos = pc.k0 + j;
+        const int dist = int(qpos) - int(pos);
+        if (dist < 0 || dist >= int(pc.window)) continue;
+        const uint slot = pc.kv_cap > 0u ? pos % pc.kv_cap : pos;
+        const uint hoffw = (slot * KD + g * 128u + o4) >> 1u;             // v_load4<uint16_t>: word pair
+        const vec2 k01 = unpackHalf2x16(bkc.v[hoffw]);
+        const vec2 k23 = unpackHalf2x16(bkc.v[hoffw + 1u]);
+        // CUDA's left fold, which nvcc emits as the fma chain (GLSL without contraction
+        // would fold mul-then-add with different rounding — write the chain explicitly):
+        float a = fma(q0, k01.x, fma(q1, k01.y, fma(q2, k23.x, q3 * k23.y)));
+        float l = wsum32(a) * pc.qk_scale;
+        if (uint(dist) < pc.extent) {
+            const float b = lane < pc.d_rel
+                ? r_lane * bpr.v[uint(dist) * pc.d_rel + lane] : 0.0;
+            precise float l2 = l + wsum32(b);
+            l = l2;
+        }
+        if (l > NEG_INF) {
+            const vec2 v01 = unpackHalf2x16(bvc.v[hoffw]);
+            const vec2 v23 = unpackHalf2x16(bvc.v[hoffw + 1u]);
+            const float m_new = max(m_w, l);
+            const float alpha = m_w == NEG_INF ? 0.0 : exp(m_w - m_new);
+            const float beta = exp(l - m_new);
+            m_w = m_new;
+            precise float s2 = s_w * alpha + beta;
+            s_w = s2;
+            precise float a0 = ow0 * alpha + v01.x * beta; ow0 = a0;
+            precise float a1 = ow1 * alpha + v01.y * beta; ow1 = a1;
+            precise float a2 = ow2 * alpha + v23.x * beta; ow2 = a2;
+            precise float a3 = ow3 * alpha + v23.y * beta; ow3 = a3;
+        }
+    }
+    if (lane == 0u) { sm_m[warp] = m_w; sm_s[warp] = s_w; }
+    sm_o[warp * 128u + o4] = ow0;
+    sm_o[warp * 128u + o4 + 1u] = ow1;
+    sm_o[warp * 128u + o4 + 2u] = ow2;
+    sm_o[warp * 128u + o4 + 3u] = ow3;
+    barrier();
+
+    const float M = max(max(sm_m[0], sm_m[1]), max(sm_m[2], sm_m[3]));
+    float sum = 0.0, o = 0.0;
+    if (M > NEG_INF) {
+        for (uint w = 0u; w < 4u; ++w) {
+            if (sm_m[w] == NEG_INF) continue;
+            const float f = exp(sm_m[w] - M);
+            precise float s2 = sum + sm_s[w] * f; sum = s2;
+            precise float o2 = o + sm_o[w * 128u + tid] * f; o = o2;
+        }
+    }
+    const uint pp = ((qi * pc.H + h) * pc.P + p) * 130u;
+    if (tid == 0u) { bpp.v[pp] = M; bpp.v[pp + 1u] = sum; }
+    bpp.v[pp + 2u + tid] = o;
+}
