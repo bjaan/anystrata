@@ -1,0 +1,54 @@
+// ik2_gate_mul.comp — gate_mul_impl_kernel of src/ik2/ik2_kernels.cu:1605-1636 behind
+// ik2::k::gate_mul (f32 only) and gate_mul_f16 (f16 and/or f32, the CUDA launcher's
+// <WRITE_F16,WRITE_F32> template pair :1810-1816 — one .comp, the flags word selects).
+// o[i] = o[i] * sigmoid(g[i]), sigmoid = 1/(1+exp(-g)) — the CUDA fold written precise
+// (RADV would otherwise contract the 1/(1+e) reciprocal-add). vec4 arm with the CUDA tail
+// step (the arena is always 16-byte aligned; the scalar-fallback arm of the CUDA source
+// cannot be reached here and stays documented). One element per thread for the tail.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0)  buffer O   { float v[]; } bo;    // in place (CUDA writes ((float4*)o)[i])
+layout(std430, binding = 1)  readonly buffer G { float v[]; } bg;
+layout(std430, binding = 2)  buffer O16 { uint  v[]; } bo16;  // f16 pairs (dummy when write_f16 = 0)
+
+layout(push_constant) uniform PC { uint n; uint flags; } pc;  // 1 write_f32, 2 write_f16
+
+#include "ik2_fp.glslh"
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    const uint n4 = pc.n >> 2u;
+    if (i < n4) {
+        const uint o4 = i * 4u;
+        const float g0 = bg.v[o4], g1 = bg.v[o4 + 1u], g2 = bg.v[o4 + 2u], g3 = bg.v[o4 + 3u];
+        precise float e0 = 1.0 + exp(-g0), e1 = 1.0 + exp(-g1);
+        precise float e2 = 1.0 + exp(-g2), e3 = 1.0 + exp(-g3);
+        const float r0 = bo.v[o4]     * (1.0 / e0);
+        const float r1 = bo.v[o4 + 1u] * (1.0 / e1);
+        const float r2 = bo.v[o4 + 2u] * (1.0 / e2);
+        const float r3 = bo.v[o4 + 3u] * (1.0 / e3);
+        if ((pc.flags & 1u) != 0u) {
+            bo.v[o4] = r0; bo.v[o4 + 1u] = r1; bo.v[o4 + 2u] = r2; bo.v[o4 + 3u] = r3;
+        }
+        if ((pc.flags & 2u) != 0u) {
+            // CUDA ((uint2*) o16)[i]: eight bytes = words 2i and 2i+1 (the prep port's law)
+            bo16.v[2u * i]     = ik2_f16_rn_bits(r0) | (ik2_f16_rn_bits(r1) << 16u);
+            bo16.v[2u * i + 1u] = ik2_f16_rn_bits(r2) | (ik2_f16_rn_bits(r3) << 16u);
+        }
+        return;
+    }
+    if (i == n4 && (pc.n & 3u) != 0u) {                   // CUDA's tail lane: the last n-(n4<<2)
+        for (uint j = (n4 << 2u); j < pc.n; ++j) {
+            precise float e = 1.0 + exp(-bg.v[j]);
+            const float r = bo.v[j] * (1.0 / e);
+            if ((pc.flags & 1u) != 0u) bo.v[j] = r;
+            if ((pc.flags & 2u) != 0u) {
+                const uint w = ik2_f16_rn_bits(r);
+                if ((j & 1u) == 0u) bo16.v[j >> 1u] = w & 0xFFFFu;
+                else                bo16.v[j >> 1u] = bo16.v[j >> 1u] | (w << 16u);
+            }
+        }
+    }
+}

@@ -59,7 +59,8 @@ HOST_ARMED = {"ik2::k::attn_flash_splits", "ik2::k::attn_decode_mma_blocks", "ik
 PORTED = {"ik2::k::to_f16", "ik2::k::decode_f16", "ik2::k::rms", "ik2::k::rms_f16",
               "ik2::k::conv4", "ik2::k::conv4_res",
               "ik2::k::prep_qkv_r_f16", "ik2::k::prep_qkv_r_f16_at", "ik2::k::prep_qkv_r_f16_block",
-              "ik2::k::attn_multi_f16", "ik2::k::attn_decode_f16"}
+              "ik2::k::attn_multi_f16", "ik2::k::attn_decode_f16",
+              "ik2::k::gate_mul", "ik2::k::gate_mul_f16"}
 
 def ast_of(header):
     tu = tempfile.NamedTemporaryFile("w", suffix=".cpp", delete=False)
