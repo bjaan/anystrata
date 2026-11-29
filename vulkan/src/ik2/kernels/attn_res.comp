@@ -1,0 +1,277 @@
+// ik2_attn_res.comp — attn_res_vec4_kernel of src/ik2/ik2_kernels.cu:532-660 behind
+// ik2::k::attn_res_rms_f16 (FUSED_RMS=true) and attn_res / attn_res_jobs (FUSED_RMS=false,
+// out written; a job is the grid's second dim — flattened as wg.y). The CUDA launcher picks
+// BLOCK_THREADS 576 for C==4608 and 512 for C<=4096 (:5172-5181); this port builds the 512
+// arm (the model's C=2304: c4=576, d4_0=tid covers 0..511, d4_1=tid+512 the last 64 — the
+// CUDA shape at 512 exactly) and refuses C==4608 by name until its 576 twin is demanded.
+// ResStates' up to 12 pointers arrive as 12 storage buffers (positional; absent states bind
+// as size-4 dummies — the runtime has no device-pointer indirection).
+//
+// The fold orders follow the CUDA body: per-thread partials (sum_sq, the three query dots)
+// strided over the two float4 slots a thread owns, wsum32 the exact xor butterfly, per-warp
+// sh_red[warp][i*4+k] (row stride kResMax*4 = 48), warp 0 merges the NUM_WARPS rows and the
+// three query softmaxes (attn_res_warp0_softmax :504 verbatim), pass 2 re-reads the states
+// and folds them ascending i per group of four (CUDA batches the four loads then folds one
+// by one — the sums are the one-by-one loop's to the bit; the port re-reads per i: same
+// values, read-only states; the load batching is perf work for after parity).
+// rsqrtf -> 1/sqrt (the rms port's law); wmax32 the fmax butterfly. force_subgroup32 on.
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 512) in;
+
+layout(std430, binding = 0)  readonly buffer ST0  { float v[]; } s0;
+layout(std430, binding = 1)  readonly buffer ST1  { float v[]; } s1;
+layout(std430, binding = 2)  readonly buffer ST2  { float v[]; } s2;
+layout(std430, binding = 3)  readonly buffer ST3  { float v[]; } s3;
+layout(std430, binding = 4)  readonly buffer ST4  { float v[]; } s4;
+layout(std430, binding = 5)  readonly buffer ST5  { float v[]; } s5;
+layout(std430, binding = 6)  readonly buffer ST6  { float v[]; } s6;
+layout(std430, binding = 7)  readonly buffer ST7  { float v[]; } s7;
+layout(std430, binding = 8)  readonly buffer ST8  { float v[]; } s8;
+layout(std430, binding = 9)  readonly buffer ST9  { float v[]; } s9;
+layout(std430, binding = 10) readonly buffer ST10 { float v[]; } s10;
+layout(std430, binding = 11) readonly buffer ST11 { float v[]; } s11;
+layout(std430, binding = 12) readonly buffer QQ   { float v[]; } bq;
+layout(std430, binding = 13) readonly buffer W0   { float v[]; } w0;
+layout(std430, binding = 14) readonly buffer W1   { float v[]; } w1;
+layout(std430, binding = 15) readonly buffer W2   { float v[]; } w2;
+layout(std430, binding = 16)          buffer Y320 { float v[]; } y320;
+layout(std430, binding = 17)          buffer Y321 { float v[]; } y321;
+layout(std430, binding = 18)          buffer Y322 { float v[]; } y322;
+layout(std430, binding = 19)          buffer Y160 { uint  v[]; } y160;
+layout(std430, binding = 20)          buffer Y161 { uint  v[]; } y161;
+layout(std430, binding = 21)          buffer Y162 { uint  v[]; } y162;
+layout(std430, binding = 22)          buffer OUT  { float v[]; } bo;   // the non-fused arm (dummy when fused)
+
+layout(push_constant) uniform PC {
+    uint T, C, n, nq;
+    float res_eps, rms_eps;
+    uint flags;      // 1 fused_rms; bits 1-3 has_w[qi], 4-6 has_y32[qi], 7-9 has_y16[qi], 10-15 jobs
+} pc;
+
+#include "ik2_fp.glslh"
+
+const float NEG_INF = -uintBitsToFloat(0x7F800000u);
+#define NUM_WARPS 16u
+
+shared float sh_red[16 * 48];     // CUDA sh_red[NUM_WARPS][kResMax*4], kResMax = 12
+shared float sc_arr[3 * 12];      // [3][kResMax]
+shared float rs_rms[3];
+
+float wsum32(float v) {
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+float wmax32(float v) {
+    v = max(v, subgroupShuffleXor(v, 16u));
+    v = max(v, subgroupShuffleXor(v, 8u));
+    v = max(v, subgroupShuffleXor(v, 4u));
+    v = max(v, subgroupShuffleXor(v, 2u));
+    v = max(v, subgroupShuffleXor(v, 1u));
+    return v;
+}
+
+// CUDA: (const float4*)(st[i] + t*C) + d4 — the 12-buffer switch (uniform control flow).
+// GLSL has no globals: the token row rides in the push-constant-free helper arg (t is passed).
+vec4 st_row(uint i, uint t, uint d4) {
+    const uint o = t * (pc.C >> 2u) + d4;
+    if (i == 0u)  return vec4(s0.v[4u*o],  s0.v[4u*o+1u],  s0.v[4u*o+2u],  s0.v[4u*o+3u]);
+    if (i == 1u)  return vec4(s1.v[4u*o],  s1.v[4u*o+1u],  s1.v[4u*o+2u],  s1.v[4u*o+3u]);
+    if (i == 2u)  return vec4(s2.v[4u*o],  s2.v[4u*o+1u],  s2.v[4u*o+2u],  s2.v[4u*o+3u]);
+    if (i == 3u)  return vec4(s3.v[4u*o],  s3.v[4u*o+1u],  s3.v[4u*o+2u],  s3.v[4u*o+3u]);
+    if (i == 4u)  return vec4(s4.v[4u*o],  s4.v[4u*o+1u],  s4.v[4u*o+2u],  s4.v[4u*o+3u]);
+    if (i == 5u)  return vec4(s5.v[4u*o],  s5.v[4u*o+1u],  s5.v[4u*o+2u],  s5.v[4u*o+3u]);
+    if (i == 6u)  return vec4(s6.v[4u*o],  s6.v[4u*o+1u],  s6.v[4u*o+2u],  s6.v[4u*o+3u]);
+    if (i == 7u)  return vec4(s7.v[4u*o],  s7.v[4u*o+1u],  s7.v[4u*o+2u],  s7.v[4u*o+3u]);
+    if (i == 8u)  return vec4(s8.v[4u*o],  s8.v[4u*o+1u],  s8.v[4u*o+2u],  s8.v[4u*o+3u]);
+    if (i == 9u)  return vec4(s9.v[4u*o],  s9.v[4u*o+1u],  s9.v[4u*o+2u],  s9.v[4u*o+3u]);
+    if (i == 10u) return vec4(s10.v[4u*o], s10.v[4u*o+1u], s10.v[4u*o+2u], s10.v[4u*o+3u]);
+    return vec4(s11.v[4u*o], s11.v[4u*o+1u], s11.v[4u*o+2u], s11.v[4u*o+3u]);
+}
+// CUDA: q += job*nq*C, then (const float4*)(q + qi*C) + d4
+vec4 q_row(uint job, uint qi, uint d4) {
+    const uint o = (job * pc.nq + qi) * (pc.C >> 2u) + d4;
+    return vec4(bq.v[4u*o], bq.v[4u*o+1u], bq.v[4u*o+2u], bq.v[4u*o+3u]);
+}
+
+void main() {
+    // the CUDA grid is dim3(T, jobs), x-fastest: the runtime's 1D groups carry the linear id,
+    // split here the same way (t = id % T, job = id / T; jobs == 1 on the two fused entries)
+    const uint t = gl_WorkGroupID.x % pc.T;
+    const uint job = gl_WorkGroupID.x / pc.T;
+    if (job >= (pc.flags >> 10u)) return;   // flags bits 10+: jobs (the launcher's grid bound)
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = tid & 31u, warp = tid >> 5u;
+    const uint c4 = pc.C >> 2u;
+    const uint d4_0 = tid, d4_1 = tid + 512u;
+    const bool in0 = d4_0 < c4, in1 = d4_1 < c4;
+
+    vec4 q0[3], q1[3];
+    for (uint qi = 0u; qi < 3u; ++qi) {
+        q0[qi] = (qi < pc.nq && in0) ? q_row(job, qi, d4_0) : vec4(0.0);
+        q1[qi] = (qi < pc.nq && in1) ? q_row(job, qi, d4_1) : vec4(0.0);
+    }
+
+    // ---- pass 1: per-state sum_sq and the three query dots, reduced per warp
+    for (uint i0 = 0u; i0 < pc.n; i0 += 4u) {
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint i = i0 + j;
+            if (i >= pc.n) break;
+            const vec4 xv0 = in0 ? st_row(i, t, d4_0) : vec4(0.0);
+            const vec4 xv1 = in1 ? st_row(i, t, d4_1) : vec4(0.0);
+            float sum_sq = 0.0, qd0 = 0.0, qd1 = 0.0, qd2 = 0.0;
+            if (in0) {
+                precise float p = xv0.x * xv0.x + xv0.y * xv0.y + xv0.z * xv0.z + xv0.w * xv0.w;
+                sum_sq += p;
+                precise float d = xv0.x * q0[0].x + xv0.y * q0[0].y + xv0.z * q0[0].z + xv0.w * q0[0].w;
+                qd0 += d;
+                if (pc.nq > 1u) { precise float e = xv0.x * q0[1].x + xv0.y * q0[1].y + xv0.z * q0[1].z + xv0.w * q0[1].w; qd1 += e; }
+                if (pc.nq > 2u) { precise float f = xv0.x * q0[2].x + xv0.y * q0[2].y + xv0.z * q0[2].z + xv0.w * q0[2].w; qd2 += f; }
+            }
+            if (in1) {
+                precise float p = xv1.x * xv1.x + xv1.y * xv1.y + xv1.z * xv1.z + xv1.w * xv1.w;
+                sum_sq += p;
+                precise float d = xv1.x * q1[0].x + xv1.y * q1[0].y + xv1.z * q1[0].z + xv1.w * q1[0].w;
+                qd0 += d;
+                if (pc.nq > 1u) { precise float e = xv1.x * q1[1].x + xv1.y * q1[1].y + xv1.z * q1[1].z + xv1.w * q1[1].w; qd1 += e; }
+                if (pc.nq > 2u) { precise float f = xv1.x * q1[2].x + xv1.y * q1[2].y + xv1.z * q1[2].z + xv1.w * q1[2].w; qd2 += f; }
+            }
+            sum_sq = wsum32(sum_sq); qd0 = wsum32(qd0); qd1 = wsum32(qd1); qd2 = wsum32(qd2);
+            if (lane == 0u) {
+                sh_red[warp * 48u + i * 4u + 0u] = sum_sq;
+                sh_red[warp * 48u + i * 4u + 1u] = qd0;
+                sh_red[warp * 48u + i * 4u + 2u] = qd1;
+                sh_red[warp * 48u + i * 4u + 3u] = qd2;
+            }
+        }
+    }
+    barrier();
+
+    // ---- warp 0: the softmax over the states (attn_res_warp0_softmax, verbatim folds)
+    if (warp == 0u) {
+        float ss = 0.0, d0 = 0.0, d1 = 0.0, d2 = 0.0;
+        if (lane < pc.n) {
+            for (uint w = 0u; w < NUM_WARPS; ++w) {
+                ss += sh_red[w * 48u + lane * 4u + 0u];
+                d0 += sh_red[w * 48u + lane * 4u + 1u];
+                d1 += sh_red[w * 48u + lane * 4u + 2u];
+                d2 += sh_red[w * 48u + lane * 4u + 3u];
+            }
+        }
+        const float r = (lane < pc.n) ? 1.0 / sqrt(ss / float(pc.C) + pc.res_eps) : 0.0;
+        const float inv_sqrt_c = 1.0 / sqrt(float(pc.C));
+        const float raw[3] = float[3](d0 * r * inv_sqrt_c, d1 * r * inv_sqrt_c, d2 * r * inv_sqrt_c);
+        for (uint qi = 0u; qi < 3u; ++qi) {
+            if (qi >= pc.nq) break;
+            const float s_i = (lane < pc.n) ? raw[qi] : NEG_INF;
+            const float m = wmax32(s_i);
+            const float e_i = (lane < pc.n) ? exp(s_i - m) : 0.0;
+            const float sum = wsum32(e_i);
+            if (lane < pc.n) sc_arr[qi * 12u + lane] = (e_i / sum) * r;
+        }
+    }
+    barrier();
+
+    // ---- pass 2: the weighted state sum
+    vec4 o0[3], o1[3];
+    for (uint qi = 0u; qi < 3u; ++qi) { o0[qi] = vec4(0.0); o1[qi] = vec4(0.0); }
+    for (uint i0 = 0u; i0 < pc.n; i0 += 4u) {
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint i = i0 + j;
+            if (i >= pc.n) break;
+            const vec4 xv0 = in0 ? st_row(i, t, d4_0) : vec4(0.0);
+            const vec4 xv1 = in1 ? st_row(i, t, d4_1) : vec4(0.0);
+            for (uint qi = 0u; qi < 3u; ++qi) {
+                if (qi >= pc.nq) break;
+                const float w_qi = sc_arr[qi * 12u + i];
+                if (in0) {
+                    precise float ax = o0[qi].x + w_qi * xv0.x; o0[qi].x = ax;
+                    precise float ay = o0[qi].y + w_qi * xv0.y; o0[qi].y = ay;
+                    precise float az = o0[qi].z + w_qi * xv0.z; o0[qi].z = az;
+                    precise float aw = o0[qi].w + w_qi * xv0.w; o0[qi].w = aw;
+                }
+                if (in1) {
+                    precise float bx = o1[qi].x + w_qi * xv1.x; o1[qi].x = bx;
+                    precise float by = o1[qi].y + w_qi * xv1.y; o1[qi].y = by;
+                    precise float bz = o1[qi].z + w_qi * xv1.z; o1[qi].z = bz;
+                    precise float bw = o1[qi].w + w_qi * xv1.w; o1[qi].w = bw;
+                }
+            }
+        }
+    }
+
+    if ((pc.flags & 1u) == 0u) {                          // attn_res: out[(job*nq+qi)*T + t] rows
+        for (uint qi = 0u; qi < 3u; ++qi) {
+            if (qi >= pc.nq) break;
+            const uint ob = ((job * pc.nq + qi) * pc.T + t) * c4;
+            if (in0) { bo.v[4u*(ob+d4_0)] = o0[qi].x; bo.v[4u*(ob+d4_0)+1u] = o0[qi].y; bo.v[4u*(ob+d4_0)+2u] = o0[qi].z; bo.v[4u*(ob+d4_0)+3u] = o0[qi].w; }
+            if (in1) { bo.v[4u*(ob+d4_1)] = o1[qi].x; bo.v[4u*(ob+d4_1)+1u] = o1[qi].y; bo.v[4u*(ob+d4_1)+2u] = o1[qi].z; bo.v[4u*(ob+d4_1)+3u] = o1[qi].w; }
+        }
+        return;
+    }
+
+    // ---- fused RMS (attn_res_rms_f16): per-qi sum of squares over the block, then normalize
+    for (uint qi = 0u; qi < 3u; ++qi) {
+        if (qi >= pc.nq) break;
+        float sq = 0.0;
+        if (in0) { precise float p = o0[qi].x * o0[qi].x + o0[qi].y * o0[qi].y + o0[qi].z * o0[qi].z + o0[qi].w * o0[qi].w; sq += p; }
+        if (in1) { precise float p = o1[qi].x * o1[qi].x + o1[qi].y * o1[qi].y + o1[qi].z * o1[qi].z + o1[qi].w * o1[qi].w; sq += p; }
+        sq = wsum32(sq);
+        if (lane == 0u) sh_red[warp * 48u + qi] = sq;     // CUDA sh_red[warp][qi]: row stride 48
+    }
+    barrier();
+    if (warp == 0u) {
+        for (uint qi = 0u; qi < 3u; ++qi) {
+            if (qi >= pc.nq) break;
+            float s_tot = (lane < NUM_WARPS) ? sh_red[lane * 48u + qi] : 0.0;
+            s_tot = wsum32(s_tot);
+            if (lane == 0u) rs_rms[qi] = 1.0 / sqrt(s_tot / float(pc.C) + pc.rms_eps);
+        }
+    }
+    barrier();
+
+    for (uint qi = 0u; qi < 3u; ++qi) {
+        if (qi >= pc.nq) break;
+        const float rs = rs_rms[qi];
+        const bool has_w = ((pc.flags >> (1u + qi)) & 1u) != 0u;
+        const bool has_y32 = ((pc.flags >> (4u + qi)) & 1u) != 0u;
+        const bool has_y16 = ((pc.flags >> (7u + qi)) & 1u) != 0u;
+        const uint row4 = t * c4;
+        for (uint arm = 0u; arm < 2u; ++arm) {
+            const bool use0 = arm == 0u;
+            if (use0 && !in0) continue;
+            if (!use0 && !in1) continue;
+            const uint d4 = use0 ? d4_0 : d4_1;
+            const vec4 o = use0 ? o0[qi] : o1[qi];
+            vec4 ww = vec4(1.0);
+            if (has_w) {
+                if (qi == 0u)      ww = vec4(w0.v[4u*d4], w0.v[4u*d4+1u], w0.v[4u*d4+2u], w0.v[4u*d4+3u]);
+                else if (qi == 1u) ww = vec4(w1.v[4u*d4], w1.v[4u*d4+1u], w1.v[4u*d4+2u], w1.v[4u*d4+3u]);
+                else               ww = vec4(w2.v[4u*d4], w2.v[4u*d4+1u], w2.v[4u*d4+2u], w2.v[4u*d4+3u]);
+            }
+            // CUDA: r = o * rs * ww (left fold per component)
+            precise float rx = o.x * rs; precise float ry = o.y * rs;
+            precise float rz = o.z * rs; precise float rw = o.w * rs;
+            const float r0 = rx * ww.x, r1 = ry * ww.y, r2 = rz * ww.z, r3 = rw * ww.w;
+            if (has_y32) {
+                const uint b = 4u * (row4 + d4);
+                if (qi == 0u)      { y320.v[b] = r0; y320.v[b+1u] = r1; y320.v[b+2u] = r2; y320.v[b+3u] = r3; }
+                else if (qi == 1u) { y321.v[b] = r0; y321.v[b+1u] = r1; y321.v[b+2u] = r2; y321.v[b+3u] = r3; }
+                else               { y322.v[b] = r0; y322.v[b+1u] = r1; y322.v[b+2u] = r2; y322.v[b+3u] = r3; }
+            }
+            if (has_y16) {
+                const uint p = 2u * (row4 + d4);   // CUDA ((uint2*)y16)[d4]: words 2*d4, 2*d4+1
+                const uint wlo = ik2_f16_rn_bits(r0) | (ik2_f16_rn_bits(r1) << 16u);
+                const uint whi = ik2_f16_rn_bits(r2) | (ik2_f16_rn_bits(r3) << 16u);
+                if (qi == 0u)      { y160.v[p] = wlo; y160.v[p + 1u] = whi; }
+                else if (qi == 1u) { y161.v[p] = wlo; y161.v[p + 1u] = whi; }
+                else               { y162.v[p] = wlo; y162.v[p + 1u] = whi; }
+            }
+        }
+    }
+}
