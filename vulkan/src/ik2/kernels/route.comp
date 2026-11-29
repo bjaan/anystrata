@@ -1,0 +1,75 @@
+// ik2_route.comp — route_warp_kernel of src/ik2/ik2_kernels.cu:1636-1683 behind ik2::k::route
+// (the launcher :5317-5330 picks this arm for E <= 512 — the model's E=128; the block arm at
+// :1687 is ported next to its own demand). One workgroup of 32 lanes a token: each lane holds
+// 16 scores (lane + m*32), val[m] = sigmoid(logit) + bias (the CUDA fold 1/(1+expf(-x)) + b,
+// precise-marked: RADV would contract the add into the reciprocal). K rounds of argmax: local
+// best/idx over the 16, then the xor butterfly 16,8,4,2,1 on the PAIR with CUDA's exact tie
+// rule (greater value wins; equal value takes the lower expert id). The winner invalidates
+// its own slot ((idx & 31) == lane -> val[idx >> 5] = -inf). Then lane 0: insertion sort
+// ascending, re-sigmoid the picks, w = sc / (sum + 1e-20) * scale.
+//
+// force_subgroup32 (the CUDA warp exactly). exp vs CUDA expf: a few ulp on RADV, absorbed by
+// the CUDA test's 2e-5 weight band; the PICKS are exact integer comparisons on the same
+// floats both sides compute — the tie ordering is the contract, and it is transcribed.
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 32) in;
+
+layout(std430, binding = 0) readonly buffer LG   { float v[]; } blg;
+layout(std430, binding = 1) readonly buffer BIAS { float v[]; } bb;
+layout(std430, binding = 2) buffer TOP  { int   v[]; } bt;
+layout(std430, binding = 3) buffer W    { float v[]; } bwd;
+
+layout(push_constant) uniform PC { uint E, K; float scale; } pc;
+
+const float NEG_INF = -uintBitsToFloat(0x7F800000u);
+
+float sigmoid(float x) { precise float e = 1.0 + exp(-x); return 1.0 / e; }
+
+void main() {
+    const uint t = gl_WorkGroupID.x, lane = gl_LocalInvocationID.x;
+    const uint lbase = t * pc.E;
+    float val[16];
+    for (uint m = 0u; m < 16u; ++m) {
+        const uint e = lane + m * 32u;
+        val[m] = e < pc.E ? sigmoid(blg.v[lbase + e]) + bb.v[e] : NEG_INF;
+    }
+    int ch[16];
+    for (uint k = 0u; k < pc.K; ++k) {
+        float best = NEG_INF;
+        uint idx = 0x7FFFFFFFu;
+        for (uint m = 0u; m < 16u; ++m) {
+            const uint e = lane + m * 32u;
+            if (val[m] > best || (val[m] == best && e < idx)) { best = val[m]; idx = e; }
+        }
+        // CUDA's butterfly on the (best, idx) pair, tie rule transcribed
+        for (uint o = 16u; o >= 1u; o >>= 1u) {
+            const float ob = subgroupShuffleXor(best, o);
+            const uint oi = subgroupShuffleXor(idx, o);
+            if (ob > best || (ob == best && oi < idx)) { best = ob; idx = oi; }
+        }
+        ch[k] = int(idx);
+        if (idx < pc.E && (idx & 31u) == lane) val[idx >> 5u] = NEG_INF;
+    }
+    if (lane == 0u) {
+        for (uint a = 1u; a < pc.K; ++a) {          // ascending expert order (CUDA's insertion sort)
+            const int x = ch[a];
+            int b = int(a) - 1;
+            while (b >= 0 && ch[b] > x) { ch[b + 1] = ch[b]; --b; }
+            ch[b + 1] = x;
+        }
+        float sc[16], sum = 0.0;
+        for (uint k = 0u; k < pc.K; ++k) {
+            sc[k] = sigmoid(blg.v[lbase + uint(ch[k])]);
+            precise float s2 = sum + sc[k];
+            sum = s2;
+        }
+        for (uint k = 0u; k < pc.K; ++k) {
+            bt.v[t * pc.K + k] = ch[k];
+            precise float e2 = sum + 1e-20;
+            precise float q = sc[k] / e2;
+            bwd.v[t * pc.K + k] = q * pc.scale;
+        }
+    }
+}
