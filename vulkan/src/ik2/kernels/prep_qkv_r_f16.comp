@@ -126,8 +126,10 @@ void main() {
         bq.v[row + l4 + 3u] = o3;
         if (has_q16 != 0) {
             const uint o = ((t * pc.H + rem) * pc.D) >> 1u;
-            bq16.v[o + lane]      = ik2_f16_rn_bits(o0) | (ik2_f16_rn_bits(o1) << 16u);
-            bq16.v[o + lane + 1u] = ik2_f16_rn_bits(o2) | (ik2_f16_rn_bits(o3) << 16u);
+            // CUDA ((uint2*) dst16)[lane]: eight bytes = words 2*lane and 2*lane+1 (lane*4
+            // floats / 2 = 2*lane; o + lane would collide with the neighbor lane's pair)
+            bq16.v[o + 2u * lane]     = ik2_f16_rn_bits(o0) | (ik2_f16_rn_bits(o1) << 16u);
+            bq16.v[o + 2u * lane + 1u] = ik2_f16_rn_bits(o2) | (ik2_f16_rn_bits(o3) << 16u);
         }
     } else if (rem < pc.H + pc.KVh) {                     // k cache rows: l2clip -> f16 cache
         const uint kv = rem - pc.H;
@@ -137,8 +139,8 @@ void main() {
         float o0, o1, o2, o3;
         clip4(x0, x1, x2, x3, 1.0, 1.0, 1.0, 1.0, pc.qk_clip, 1.0, o0, o1, o2, o3);
         const uint o = ((slot * pc.KVh + kv) * pc.D) >> 1u;
-        bkc.v[o + lane]      = ik2_f16_rn_bits(o0) | (ik2_f16_rn_bits(o1) << 16u);
-        bkc.v[o + lane + 1u] = ik2_f16_rn_bits(o2) | (ik2_f16_rn_bits(o3) << 16u);
+        bkc.v[o + 2u * lane]     = ik2_f16_rn_bits(o0) | (ik2_f16_rn_bits(o1) << 16u);
+        bkc.v[o + 2u * lane + 1u] = ik2_f16_rn_bits(o2) | (ik2_f16_rn_bits(o3) << 16u);
     } else if (rem < pc.H + 2u * pc.KVh) {                // v cache rows: rms -> f16 cache
         const uint kv = rem - pc.H - pc.KVh;
         const uint slot = pc.kv_cap > 0u ? (pos0 + t) % pc.kv_cap : (pos0 + t);
@@ -147,8 +149,8 @@ void main() {
         float o0, o1, o2, o3;
         rms4(x0, x1, x2, x3, pc.eps, float(pc.D), o0, o1, o2, o3);
         const uint o = ((slot * pc.KVh + kv) * pc.D) >> 1u;
-        bvc.v[o + lane]      = ik2_f16_rn_bits(o0) | (ik2_f16_rn_bits(o1) << 16u);
-        bvc.v[o + lane + 1u] = ik2_f16_rn_bits(o2) | (ik2_f16_rn_bits(o3) << 16u);
+        bvc.v[o + 2u * lane]     = ik2_f16_rn_bits(o0) | (ik2_f16_rn_bits(o1) << 16u);
+        bvc.v[o + 2u * lane + 1u] = ik2_f16_rn_bits(o2) | (ik2_f16_rn_bits(o3) << 16u);
     } else {                                              // r rows: l2clip, d_rel wide (loop arm)
         const uint h = rem - pc.H - 2u * pc.KVh;
         const uint row = t * r_ld + h * pc.d_rel;

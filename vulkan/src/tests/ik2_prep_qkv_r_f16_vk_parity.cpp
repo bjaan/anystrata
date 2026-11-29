@@ -33,10 +33,12 @@ float h2f_u(uint16_t h) {
 }
 
 double worst_ratio = 0; size_t worst_at = 0; const char* worst_what = "";
-void check(const char* what, size_t i, double got, double want) {
-    const double lim = 1e-6 + 2e-5 * std::fabs(want);
+double worst_got = 0, worst_want = 0;
+void check(const char* what, size_t i, double got, double want,
+           double rtol = 2e-5, double atol = 1e-6) {   // the CUDA expect()'s f32 defaults (:71)
+    const double lim = atol + rtol * std::fabs(want);
     const double q = std::fabs(got - want) / lim;
-    if (q > worst_ratio) { worst_ratio = q; worst_at = i; worst_what = what; }
+    if (q > worst_ratio) { worst_ratio = q; worst_at = i; worst_what = what; worst_got = got; worst_want = want; }
 }
 
 int run_case(int T, int H, int KV, int D, int d_rel, bool qclip, bool rclip, bool logpos, bool q16, int kv_cap) {
@@ -52,7 +54,7 @@ int run_case(int T, int H, int KV, int D, int d_rel, bool qclip, bool rclip, boo
     for (auto& v : rv) v = u(rng);
     for (auto& v : rsc) v = u(rng) * 0.5f;
     std::vector<int> pos(logpos ? T : 0);
-    for (int t = 0; t < T; ++t) pos[t] = 17 + t * 13;
+    for (int t = 0; t < (logpos ? T : 0); ++t) pos[t] = 17 + t * 13;
     const float qk_clip = 8.0f, rel_clip = 6.0f, eps = 1e-6f, alpha = 0.6f, n_floor = 512.0f;
     const int ctx = kv_cap > 0 ? kv_cap : (T + 40);
     const int pos0 = kv_cap > 0 ? 37 : 0;
@@ -150,16 +152,17 @@ int run_case(int T, int H, int KV, int D, int d_rel, bool qclip, bool rclip, boo
         const int slot = kv_cap > 0 ? (pos0 + t) % kv_cap : (pos0 + t);
         for (int kv = 0; kv < KV; ++kv) for (int d = 0; d < D; ++d) {
             const size_t i = (size_t) slot * KV * D + kv * D + d;
-            check("k16", i, h2f_u(gkc[i]), wkc[i]);
-            check("v16", i, h2f_u(gvc[i]), wvc[i]);
+            check("k16", i, h2f_u(gkc[i]), wkc[i], 2e-3, 1e-4);   // the f16 quantum band, the CUDA test's own
+            check("v16", i, h2f_u(gvc[i]), wvc[i], 2e-3, 1e-4);
         }
     }
-    if (q16) for (size_t i = 0; i < wkq16.size(); ++i) check("q16", i, h2f_u(gq16[i]), (double) wkq16[i]);
+    if (q16) for (size_t i = 0; i < wkq16.size(); ++i) check("q16", i, h2f_u(gq16[i]), wq[i], 2e-3, 1e-4);
 
     const bool pass = worst_ratio < 1.0;
-    std::printf("prep_qkv_r_f16 T=%d qclip=%d rclip=%d logpos=%d q16=%d ring=%d: worst %.3f of bound (%s[%zu]) %s\n",
+    std::printf("prep_qkv_r_f16 T=%d qclip=%d rclip=%d logpos=%d q16=%d ring=%d: worst %.3f of bound (%s[%zu] got %.6f want %.6f) %s\n",
                 T, qclip ? 1 : 0, rclip ? 1 : 0, logpos ? 1 : 0, q16 ? 1 : 0, kv_cap,
-                worst_ratio, worst_what, worst_at, pass ? "PASS" : "FAIL");
+                worst_ratio, worst_what, worst_at, worst_got, worst_want, pass ? "PASS" : "FAIL");
+    worst_ratio = 0;
     return pass ? 0 : 1;
 }
 
