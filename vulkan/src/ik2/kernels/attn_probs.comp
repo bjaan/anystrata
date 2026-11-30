@@ -1,0 +1,130 @@
+// ik2_attn_probs.comp — attn_probs_bias_f16_kernel of src/ik2/ik2_kernels.cu:853-893 (arm 0,
+// the prefill's hot kernel: the relative bias arrives as a table [Tq*H][extent], indexed by
+// distance) and attn_probs_f16_kernel (:799-849, arm 1: the bias computed here from
+// r [Tq][H][d_rel] . proj [extent][d_rel]) — one .comp, the arm word selects. The CUDA grid
+// is dim3(Tq, H) x kBlk=256; flattened to wg = i + Tq*h here (the runtime launches 1D).
+//
+// The online softmax fold is CUDA's, transcribed precise (exp vs CUDA's __expf in the bias
+// arm: RADV's exp is a few ulp, absorbed by the CUDA test's own band for this kernel —
+// expect(..., 2e-4, 1e-9) on the f16 values at tests/ik2_kernels_test.cu). bmax/bsum: the
+// halving shared-memory trees of ik2_kernels.cu:140-163, result in every thread.
+//
+// The f16 output: hand RNE (packHalf2x16 truncates — the to_f16 law). The packed-word law
+// from the prep port: a u16 lives in a u32 word with its neighbor, so a per-element
+// read-modify-write across threads would RACE — every loop here processes an aligned PAIR
+// (2 words a thread, 512 elements a block-pass): each word exactly one writer. The row
+// length nk is even (the launcher refuses odd nk rather than scribble the last word's
+// neighbor row).
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer LG    { float v[]; } blg;   // [H][Tq][nk] raw dots
+layout(std430, binding = 1)          buffer OUT16 { uint  v[]; } bo;    // [H][Tq][nk] f16 pairs
+layout(std430, binding = 2) readonly buffer R     { float v[]; } br;    // [Tq][H][d_rel] (arm 1)
+layout(std430, binding = 3) readonly buffer PROJ  { float v[]; } bpr;   // [extent][d_rel] (arm 1)
+layout(std430, binding = 4) readonly buffer BIAS  { float v[]; } bb;    // [Tq*H][extent] (arm 0; dummy on arm 1)
+layout(std430, binding = 5) readonly buffer SINK  { float v[]; } bsk;   // [Tq][H]
+
+layout(push_constant) uniform PC {
+    uint H, Tq, nk, qpos0, kpos0;
+    float qk_scale;
+    uint d_rel, extent, window;
+    uint arm;                       // 0 bias-table, 1 r-dot
+} pc;
+
+#include "ik2_fp.glslh"
+
+shared float sh[256];
+
+const float NEG_INF = -uintBitsToFloat(0x7F800000u);
+
+// bmax/bsum (ik2_kernels.cu:152/:140): halving tree, every thread gets sh[0]
+float bmax(float v) {
+    const uint tid = gl_LocalInvocationID.x;
+    sh[tid] = v;
+    barrier();
+    for (uint o = 128u; o > 0u; o >>= 1u) {
+        if (tid < o) { precise float s = max(sh[tid], sh[tid + o]); sh[tid] = s; }
+        barrier();
+    }
+    const float r = sh[0];
+    barrier();
+    return r;
+}
+float bsum(float v) {
+    const uint tid = gl_LocalInvocationID.x;
+    sh[tid] = v;
+    barrier();
+    for (uint o = 128u; o > 0u; o >>= 1u) {
+        if (tid < o) { precise float s = sh[tid] + sh[tid + o]; sh[tid] = s; }
+        barrier();
+    }
+    const float r = sh[0];
+    barrier();
+    return r;
+}
+
+// the logit of key j for row (i, h): raw * qk_scale + bias (arm 0 table / arm 1 r-dot)
+float logit_at(uint i, uint h, int j, int qp) {
+    const uint rowb = (h * pc.Tq + i) * pc.nk;
+    float l = blg.v[rowb + uint(j)] * pc.qk_scale;
+    const int dist = qp - (int(pc.kpos0) + j);
+    if (dist >= 0 && uint(dist) < pc.extent) {
+        if (pc.arm == 0u) {
+            l += bb.v[(i * pc.H + h) * pc.extent + uint(dist)];
+        } else {
+            const uint pbase = uint(dist) * pc.d_rel, rbase = (i * pc.H + h) * pc.d_rel;
+            float b = 0.0;
+            for (uint e = 0u; e < pc.d_rel; ++e) {
+                precise float p = br.v[rbase + e] * bpr.v[pbase + e];
+                precise float s = b + p;
+                b = s;
+            }
+            l += b;
+        }
+    }
+    return l;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint wg = gl_WorkGroupID.x;
+    if (wg >= pc.Tq * pc.H) return;
+    const uint i = wg % pc.Tq, h = wg / pc.Tq;
+    const uint rowb = (h * pc.Tq + i) * pc.nk;
+    const int qp = int(pc.qpos0 + i);
+    const int j_lo = min(int(pc.nk), max(0, qp - int(pc.kpos0) - int(pc.window) + 1));
+    const int j_hi = max(j_lo, min(int(pc.nk), qp - int(pc.kpos0) + 1));
+
+    float mx = NEG_INF, sum = 0.0;
+    for (int j2 = (j_lo & ~1) + 2 * int(tid); j2 < j_hi; j2 += 512) {
+        for (int k = 0; k < 2; ++k) {
+            const int j = j2 + k;
+            if (j < j_lo || j >= j_hi) continue;
+            const float l = logit_at(i, h, j, qp);
+            if (l > mx) {
+                precise float s2 = (mx == NEG_INF ? 0.0 : sum * exp(mx - l)) + 1.0;
+                sum = s2; mx = l;
+            } else {
+                precise float s2 = sum + exp(l - mx);
+                sum = s2;
+            }
+        }
+    }
+    const float sk = bsk.v[i * pc.H + h];
+    const float m = max(bmax(mx), sk);
+    const float s_scaled = (mx == NEG_INF) ? 0.0 : sum * exp(mx - m);
+    const float inv = 1.0 / (bsum(s_scaled) + exp(sk - m));
+
+    // every word of the row exactly once: pass 2*512 words... rows are nk/2 words,
+    // a thread owns words (rowb>>1) + tid + k*256; each word holds elements 2w, 2w+1
+    for (uint w0 = tid; w0 < pc.nk / 2u; w0 += 256u) {
+        const uint w = (rowb >> 1u) + w0;
+        const int e0 = int(2u * w0), e1 = e0 + 1;
+        uint bits0 = 0u, bits1 = 0u;
+        if (e0 >= j_lo && e0 < j_hi) bits0 = ik2_f16_rn_bits(exp(logit_at(i, h, e0, qp) - m) * inv);
+        if (e1 >= j_lo && e1 < j_hi) bits1 = ik2_f16_rn_bits(exp(logit_at(i, h, e1, qp) - m) * inv);
+        bo.v[w] = bits0 | (bits1 << 16u);
+    }
+}
