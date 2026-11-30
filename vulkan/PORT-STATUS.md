@@ -1104,6 +1104,37 @@ Unsloth UD-IQ2_XXS (8.49 GB — the quant sized for this board; the 17.6 GB Q4_K
 here is the model-demanded order: the decode attention family first, then prefill's flash/probs,
 the NVFP4/quant expert lanes, the loop-gate family, the drafter. ctest 17/17 unchanged.
 
+Rung 2 (same day, commits through the expert lanes): 23 kernels ported parity-green —
+to_f16, decode_f16 (573,440 values bit-exact vs decode_host + SSE2 RNE, six formats),
+rms/rms_f16, conv4/conv4_res (+hist), unpack_segments (the internal forward),
+prep_qkv_r_f16 trio, attn_decode_f16/attn_multi_f16, gate_mul(+f16), attn_res family,
+route (picks exact incl. ties), experts_gate_up_swiglu_g / experts_gate_up_swiglu /
+experts_down_g / experts_down (the SCALAR row_dot arm: decode_value per element —
+correctness first, the register lanes are the measured perf pass), moe_combine_f32,
+argmax_sum (CUDA's __device__ partials -> a static arena block: no device-global image
+here). Launcher laws learned (recorded in the .cpp headers): drain-then-read for the
+blob pointer table; span maxima over VALID slots only (stale slots faked a 39 TB
+x_span); the splice byte_at is alignment-proof (Q6_K/IQ3_XXS rows are 2-mod-4); the
+per-slot entries reuse the group kernels with ng=1 + synthesized orow[0]=s.
+experts_mma_fits -> false by law (the tensor lanes unported; the plain group path
+answers, the native_q8_0_packed_eligible precedent).
+
+**FIRST GENERATION (the milestone): the 17.6 GB Unsloth UD-Q4_K_XL (the quant the CUDA
+engine accepts — IQ2_XXS uses IQ1_S experts the engine itself refuses on every backend)
+runs the whole chain on the BC-250 with IK2_HOST=mmap --cache-gb 6:**
+  prompt: 8 tokens in 55.7 s; generation: 7 tokens in 31.7 s (0.22 tok/s);
+  generated: 220 18 220 18 220 18 220 18 (greedy)
+No trap fired: embed -> 24 looped layers (rms/qkv/attn/KV-cache/gate/res/router/experts/
+combine) -> logits -> argmax -> sample -> next token. ctest 26/26 (nine new ik2 parity
+entries). The speed is the scalar row_dot with one dispatch per slot — 6,158 expert
+dispatches in the 55 s prefill: the launch tax is the known wall (Phase 4.1's
+508k->23k consolidation is the roadmap), and the answer is now a REAL model gate:
+the CUDA tree's own numbers for this file (bench/inkling: 115 tok/s on the A6000)
+are the ceiling to climb toward with the register lanes + grouped single-launch +
+graphs. The generated token sequence must next be pinned against the CUDA engine
+on a CUDA box (bench/inkling/parity.py's method) — that is Phase 7.4's formal
+correctness gate, the fork's canary law for this engine family.
+
 Model files: /home/bert/models/Inkling-2-Mini-GGUF/ (Unsloth UD-Q4_K_XL 17.6 GB sha256
 e6427665...f3cd3, UD-IQ2_XXS 8.49 GB sha256 2f953a44...c544, mmproj-F16 3bff75ff...c5f — all
 three verified against the HF LFS oids 2026-11-27). The front end already serves the tokenizer/
