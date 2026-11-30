@@ -1,51 +1,60 @@
-# Phase 7.4 (Inkling 2 Mini on Vulkan) — resume point, 2026-11-27 (paused by user)
+# Phase 7.4 (Inkling 2 Mini on Vulkan) — resume point, 2026-11-27
 
-Branch `inkling2-vk` (from inkling2-upstream, which carries the upstream merge + README +
+Branch `inkling2-vk` (from `inkling2-upstream`, which carries the upstream merge + README +
 the standing gate green). NOTHING is pushed yet: `git push origin inkling2-vk inkling2-upstream`
 is the user's call (fork workflow: merge to main only on explicit go).
 
-## State at pause (all committed on inkling2-vk)
-- Rung 1 DONE: anystrata-gguf-ik2-vk links; loads the Q4_K_XL model end to end (IK2_HOST=mmap,
-  --cache-gb 6); halts at named kernel demands. ctest 21/21 green.
-- Ported parity-green (each with its own *_vk_parity ctest entry): to_f16, decode_f16 (573,440
-  values bit-exact, six formats), rms + rms_f16 (5 arms; the f16 encoder pinned bit-for-bit),
-  conv4/conv4_res (both arms + hist, worst 0.13 of the CUDA test's own 1e-6+2e-5*|w| bound),
-  unpack_segments (internal forward, 5 shapes both arms).
-- Host-armed queries (host_queries.cpp + HOST_ARMED in gen_ik2_stubs.py): attn_flash_splits,
-  attn_decode_mma_blocks/scratch, cand_scratch, enable_grouped_tensor_products.
-- Roster: 87 contract traps + 6 internal traps + 3 host-defined (host_decode.cpp).
+## State: FIRST GENERATION REACHED
+`build-vk/bin/anystrata-gguf-ik2-vk` loads the Unsloth UD-Q4_K_XL (17.6 GB) and decodes,
+no trap fired:
+  IK2_HOST=mmap build-vk/bin/anystrata-gguf-ik2-vk \
+    --model models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf \
+    --max-context 4096 --cache-gb 6 --tokens "220,18,24,16,22,2942,220,17" --gen 8
+  -> generated: 220 18 220 18 220 18 220 18 (greedy); prompt 8 tok 55.7 s; gen 0.22 tok/s
+ctest 26/26 (nine new ik2 parity entries). 23 kernels ported parity-green; roster:
+72 contract traps + 6 internal + 3 host-defined + 8 host-armed. Full detail:
+vulkan/PORT-STATUS.md "Phase 7.4". The prep_qkv_r pause item is DONE (parity green;
+the uint2 word-pair stride bug it caught is recorded in that commit).
 
-## THE ONE UNFINISHED ITEM (do this first on resume)
-prep_qkv_r_f16 comp + launcher are WRITTEN and the ENGINE BUILDS and links (roster PORTED:
-f16 trio); the parity test ik2_prep_qkv_r_f16_vk_parity.cpp compiles clean (fsyntax-only) but
-was NEVER BUILT OR RUN — do:
-  cmake -S . -B build-vk ... ; cmake --build build-vk -j2 --target ik2_prep_qkv_r_f16_vk_parity
-  build-vk/bin/ik2_prep_qkv_r_f16_vk_parity
-then run the model gate:
-  IK2_HOST=mmap tools/vulkan/leg.sh --gate engine timeout 420 build-vk/bin/anystrata-gguf-ik2-vk \
-    --model models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf --max-context 4096 \
-    --cache-gb 6 --tokens "220,18,24,16,22,2942,220,17" --gen 8
-Expect the halt to advance past prep_qkv_r (the demand was ik2::k::prep_qkv_r_f16 before this
-port). Suspect first if the test FAILS: the slot/kv_cap row bounds (xkc size), the r-row loop
-arm fold order, force_subgroup32 wiring (kernel_load arg 7 = true, workgroup 32).
-Commit with the measured halt line either way.
+## Next legs, in order
+1. PIN THE ANSWER (the formal gate): the same tokens through the CUDA engine on a CUDA box
+   (bench/inkling/parity.py's method) and pin the generated-id line as this engine's canary
+   (docs/CANARY.md pattern). Expect divergence only at scalar-vs-register fold orders; the
+   fork's bar is the teacher-forced harness, not bits.
+2. SERVE IT: front end + engine over the OpenAI API (the front end already passes
+   inkling_chat.py on this exact file).
+3. SPEED (the measured road, Phase 4.1's history): the NVFP4/Q8_0 register row_dot arms
+   (ik2_kernels.cu:3007/:3022 — dot16 chains; the fold orders differ from the scalar arm,
+   so pin against the CUDA values first), the grouped single-launch (u32 offset table +
+   slots instead of one dispatch per group/slot — 6,158 expert dispatches dominated the
+   55 s prefill: the launch tax is the wall), then ik2's own cudaGraph path on the
+   vk_runtime capture layer.
+4. REMAINING DEMANDS from the trap list (model order, the CUDA launchers are the spec):
+   the prefill long-context attn family (attn_probs_f16/attn_flash*/attn_block*),
+   loop_gates/softcap, rope/to_f16_limbs + the INT8-limb DP4A lanes, cand_topk + the
+   sampler trio, the draft trio (migrated draft traps + ik2::draft's internal kernels),
+   fp8 KV (IK2_KV=fp8: the prep_qkv_r_fp8*/store arms), the K-quant expert lanes
+   (Q5_K/Q6_K register arms), and the mma tensor lanes last (ordered-FP32 fallback per
+   PORT-NOTES lineage). tests/ik2_kernels_test.cu stays the per-kernel parity oracle at
+   ITS bound (1e-6 + 2e-5*|want| f32; 2e-3/1e-4 f16 rows), never looser.
 
-## Then, in model-demanded order (from the trap list, the CUDA launchers are the spec)
-l2clip? no: next demands after prep are the attn family (attn_probs_f16 / attn_decode_mma_f16 /
-attn_combine / attn_res*), route_token/route_warp, gather/scatter, the expert lanes
-(mv_f16_rows / mv_blocks / experts_gate_up/down — NVFP4 + Q5_K/Q6_K/Q8_0: the q5_k/q6_k/q8_0/
-iq block math already exists in vulkan/src/kernels/*.comp to clone), then loop_gates, swiglu,
-moe_combine, rope/to_f16_limbs, argmax/cand_topk (sampler), and the draft trio.
-The CUDA test suite tests/ik2_kernels_test.cu is the parity oracle per kernel (port its arms
-into ik2_*_vk_parity.cpp files at ITS bound 1e-6 + 2e-5*|want|, never looser).
-
-## House rules that applied this session (repeat them)
-- leg.sh gates every model load; the IQ2_XXS file is NOT an ik2 file (IQ1_S experts: the engine
-  refuses it by name — use Q4_K_XL for bring-up; IQ3_XXS/IQ4_XS are the later full-residency
-  candidates).
-- After any state change the gate battery is tools/vulkan/post-restart-verify.sh (poly canary,
-  both regimes) — required BEFORE merging the inkling branches to main, since vk_blas.cpp and
-  the compat headers changed (the PEDANTIC->CPU-lane routing could move poly's numbers if any
-  poly site asked for PEDANTIC: it does not; the gate must still be re-run green before merge).
-- migrate_ik2.py / gen_ik2_stubs.py regenerate the vk copies + roster: run them after ANY
-  src/ik2 change; PORTED/HOST_ARMED sets are the machine list of what is real.
+## Laws this session wrote (keep them)
+- migrate_ik2.py / gen_ik2_stubs.py regenerate the vk copies + roster after ANY src/ik2
+  change; PORTED / HOST_ARMED / HOST_DEFINED / OVERRIDES are the machine lists.
+- Blob device-pointer tables: device_sync, then copy_d2h, resolve host-side (the table
+  holds wrapped pointers: subtract kPtrBias), bind positionally. Span maxima ONLY over
+  valid slots (stale table bytes faked a 39 TB x_span).
+- decode_value's byte_at splices two words — any row base works (Q6_K/IQ3_XXS rows are
+  2-mod-4); launcher spans +4 for the splice word. The block base rides the shared cell
+  ik2_blk_base (mutable globals are illegal in Vulkan GLSL).
+- CUDA __device__ globals (argmax partials) -> static arena blocks.
+- experts_mma_fits -> false by law while the tensor lanes are unported (the plain group
+  path answers; the tensor launches keep their named traps — native_q8_0_packed_eligible
+  precedent).
+- Per-slot CUDA entries (experts_gate_up_swiglu / experts_down) reuse the group kernels
+  with ng=1 + a synthesized orow[0]=s scratch.
+- leg.sh gates every model load; one heavy job at a time; the IQ2_XXS file is NOT an ik2
+  file (IQ1_S experts: refused on CUDA too); Q4_K_XL is the bring-up quant, IQ3_XXS/IQ4_XS
+  the later full-residency candidates.
+- Before merging the inkling branches to main: re-run tools/vulkan/post-restart-verify.sh
+  (poly canary, BOTH regimes) — vk_blas.cpp and the compat headers changed.
