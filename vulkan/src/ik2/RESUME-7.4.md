@@ -21,8 +21,17 @@ the uint2 word-pair stride bug it caught is recorded in that commit).
    (bench/inkling/parity.py's method) and pin the generated-id line as this engine's canary
    (docs/CANARY.md pattern). Expect divergence only at scalar-vs-register fold orders; the
    fork's bar is the teacher-forced harness, not bits.
-2. SERVE IT: front end + engine over the OpenAI API (the front end already passes
-   inkling_chat.py on this exact file).
+2. SERVE IT: PROVEN END TO END except the engine's next named demand. The front end
+   (build-frontend/bin/anystrata — the Vulkan tree has no front end) + engine serve works:
+   /health loaded=true, the Inkling typed-block template renders, a chat request reaches
+   the engine and halts at `ik2::k::attn_flash_f16` (the prefill flash path — leg 4's
+   first item). Serve line that got there:
+     IK2_HOST=mmap build-frontend/bin/anystrata --engine build-vk/bin/anystrata-gguf-ik2-vk \
+       -m $M --host 127.0.0.1 --port 18093 --alias inkling-2-mini-vk --temp 0 \
+       -- --model $M --max-context 8192 --cache-gb 4
+   (--cache-gb 4: the default 60 GB cannot map on a 14.7 GB card; the harness passes
+   everything after -- to the engine, and the engine's own --model is REQUIRED after
+   the -- even though -m names it for the front end.)
 3. SPEED (the measured road, Phase 4.1's history): the NVFP4/Q8_0 register row_dot arms
    (ik2_kernels.cu:3007/:3022 — dot16 chains; the fold orders differ from the scalar arm,
    so pin against the CUDA values first), the grouped single-launch (u32 offset table +
