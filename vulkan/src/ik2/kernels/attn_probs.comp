@@ -117,14 +117,30 @@ void main() {
     const float s_scaled = (mx == NEG_INF) ? 0.0 : sum * exp(mx - m);
     const float inv = 1.0 / (bsum(s_scaled) + exp(sk - m));
 
-    // every word of the row exactly once: pass 2*512 words... rows are nk/2 words,
-    // a thread owns words (rowb>>1) + tid + k*256; each word holds elements 2w, 2w+1
-    for (uint w0 = tid; w0 < pc.nk / 2u; w0 += 256u) {
-        const uint w = (rowb >> 1u) + w0;
-        const int e0 = int(2u * w0), e1 = e0 + 1;
-        uint bits0 = 0u, bits1 = 0u;
-        if (e0 >= j_lo && e0 < j_hi) bits0 = ik2_f16_rn_bits(exp(logit_at(i, h, e0, qp) - m) * inv);
-        if (e1 >= j_lo && e1 < j_hi) bits1 = ik2_f16_rn_bits(exp(logit_at(i, h, e1, qp) - m) * inv);
-        bo.v[w] = bits0 | (bits1 << 16u);
+    if ((pc.nk & 1u) == 0u) {
+        // even row length: every row starts at an even GLOBAL element (rowb = row * nk),
+        // so every word belongs wholly to one row: pair loop, one whole-word writer each.
+        for (uint w0 = tid; w0 < pc.nk / 2u; w0 += 256u) {
+            const int e0 = int(2u * w0), e1 = e0 + 1;
+            uint bits0 = 0u, bits1 = 0u;
+            if (e0 >= j_lo && e0 < j_hi) bits0 = ik2_f16_rn_bits(exp(logit_at(i, h, e0, qp) - m) * inv);
+            if (e1 >= j_lo && e1 < j_hi) bits1 = ik2_f16_rn_bits(exp(logit_at(i, h, e1, qp) - m) * inv);
+            bo.v[(rowb >> 1u) + w0] = bits0 | (bits1 << 16u);
+        }
+        return;
+    }
+
+    // ODD row length (a short prompt: the serve path's nk = the key count): row starts
+    // alternate parity, so a word can hold one element of TWO rows — two workgroups touch
+    // it. The race-free protocol: every half is cleared and set only by its owning row,
+    // through MASKED atomics (atomicAnd preserves the neighbor's half, atomicOr sets
+    // own bits) — the two ops commute across the halves, no cross-workgroup ordering.
+    for (int j = int(tid); j < int(pc.nk); j += 256) {
+        const uint p = rowb + uint(j);
+        const uint w = p >> 1u, sh = (p & 1u) * 16u;
+        uint bits = 0u;
+        if (j >= j_lo && j < j_hi) bits = ik2_f16_rn_bits(exp(logit_at(i, h, j, qp) - m) * inv);
+        atomicAnd(bo.v[w], ~(0xFFFFu << sh));
+        atomicOr(bo.v[w], bits << sh);
     }
 }

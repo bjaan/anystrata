@@ -138,7 +138,9 @@ int main() {
     bad += run_case(H, 4,  256, 100, 0,    extent, 2048, d_rel, false);  // r-dot, full-ish
     bad += run_case(H, 4,  256, 100, 0,    extent, 2048, d_rel, true);   // bias table, same
     bad += run_case(H, 8, 1056, 1500, 477, extent, 1024, d_rel, true);   // window cuts mid-row
-    bad += run_case(H, 2,  64,   3,   0,   extent, 1024, d_rel, true);   // tiny rows, odd pairs
+    bad += run_case(H, 2,  64,   3,   0,   extent, 1024, d_rel, true);   // tiny rows
+    bad += run_case(H, 2,  29,   28,  0,   extent, 2048, d_rel, true);   // ODD nk: the serve path's short prompt
+    bad += run_case(H, 4,  31,   60,  0,   extent, 2048, d_rel, false);  // ODD nk, r-dot arm
     std::printf("ik2_attn_probs_vk_parity %s\n", bad ? "FAIL" : "PASS");
     return bad ? 1 : 0;
 }

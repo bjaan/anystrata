@@ -25,7 +25,6 @@ const strata::vk::Kernel& pl_probs() {
 void launch(const float* lg, uint16_t* out16, int H, int Tq, int nk, int qpos0, int kpos0, float qk_scale,
             const float* r, const float* proj, const float* bias, int d_rel, int extent, int window,
             const float* sink, uint32_t arm) {
-    if (nk & 1) throw std::invalid_argument("attn_probs: odd nk would scribble the packed-word neighbor (port the byte lane)");
     const uint64_t lgo = strata_vk_compat::off(lg), oo = strata_vk_compat::off(out16);
     const uint64_t lg_sz = (uint64_t) H * Tq * nk * 4;
     const uint64_t bufs[6] = {
