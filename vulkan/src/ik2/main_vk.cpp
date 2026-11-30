@@ -1380,10 +1380,11 @@ struct Cand {
     const float* val = nullptr;    // [n] their logits
 } g_cand;
 
-static void gather_f16_16_kernel(const uint16_t* x16 __attribute__((unused)), const int* idx __attribute__((unused)), int n __attribute__((unused)), int C __attribute__((unused)), uint16_t* y16 __attribute__((unused))) { strata::vk_engine::missing("ik2::internal::gather_f16_16_kernel"); }
+extern "C" void ik2vk_gather_f16_16_kernel(const uint16_t* x16, const int* idx, int n, int C, uint16_t* y16);
+static void gather_f16_16_kernel(const uint16_t* x16, const int* idx, int n, int C, uint16_t* y16) { ik2vk_gather_f16_16_kernel(x16, idx, n, C, y16); }
 
 // out[idx[row]] += wr[row] * y[row] over rows (one expert's tokens: each token at most once, so no two rows collide)
-static void scatter_add_rows_kernel(const float* y __attribute__((unused)), const int* idx __attribute__((unused)), const float* wr __attribute__((unused)), int C __attribute__((unused)), float* out __attribute__((unused)), int ld __attribute__((unused))) { strata::vk_engine::missing("ik2::internal::scatter_add_rows_kernel"); }
+extern "C" void ik2vk_scatter_add_rows_kernel(int grid_x, const float* y, const int* idx, const float* wr, int C, float* out, int ld);
 
 // Y [T] rows (ldy) = rows [r0, r0 + n) of a dense matrix over X: a fused projection's part that takes its own input
 Mat mat_rows(const Mat& m, int r0, int n) {   // the rows [r0, r0 + n) of a matrix
@@ -1792,7 +1793,7 @@ void prefetch_layer(Model& M, int l, Work& W, ExpertCache& EC, int T, const Work
 }
 
 // Each token sums its experts in ascending expert order, exactly as the scalar scatter loop.
-static void combine_prefill_groups(const float* y __attribute__((unused)), const int* rows __attribute__((unused)), const float* weights __attribute__((unused)), int C __attribute__((unused)), int K __attribute__((unused)), float* out __attribute__((unused))) { strata::vk_engine::missing("ik2::internal::combine_prefill_groups"); }
+extern "C" void ik2vk_combine_prefill_groups(int grid_x, const float* y, const int* rows, const float* weights, int C, int K, float* out);
 
 void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq16, const int* top, const float* w,
                      const float* r_in, float* h_out, Work& W, ExpertCache& EC, double& t_exp) {
@@ -1916,7 +1917,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 const size_t offset = W.start[e];
                 down_product(e, sorted_input + offset * F, sorted_out + offset * C);
             }
-            combine_prefill_groups(sorted_out, X.inv, X.wtr, C, c.K, X.tmp);
+            ik2vk_combine_prefill_groups((T), sorted_out, X.inv, X.wtr, C, c.K, X.tmp);
             X.pf_layers[l % Work::kPfRing] = -1;
             return;
         }
@@ -1931,7 +1932,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             gate_up_product(e, X.ex16, X.gu32);
             k::swiglu_cap_f32(X.gu32, cnt_e, F, X.sg + st_e, X.su + st_e, c.gate_cap, c.up_cap, X.h16, g_s);
             down_product(e, X.h16, X.y32);
-            scatter_add_rows_kernel(X.y32, X.gidx + st_e, X.wtr + st_e, C, X.tmp, C);
+            ik2vk_scatter_add_rows_kernel((cnt_e), X.y32, X.gidx + st_e, X.wtr + st_e, C, X.tmp, C);
         };
         const bool pf = X.pf_layers[l % Work::kPfRing] == l;
         X.miss_pos.assign(c.E, -1);
@@ -2038,7 +2039,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 const int cnt_e = W.cnt[e], st_e = W.start[e];
                 k::decode_f16(Ly.ty[2], X.slot_ptrs[e] + b0g + b1u, (size_t) Cd * F, X.w16, g_s);
                 gemm16(X.w16, Cd, F, X.tp_h + (size_t) st_e * F, cnt_e, X.y32, Cd);
-                scatter_add_rows_kernel(X.y32, X.gidx + st_e, X.wtr + st_e, Cd,
+                ik2vk_scatter_add_rows_kernel((cnt_e), X.y32, X.gidx + st_e, X.wtr + st_e, Cd,
                                                                X.tmp + (size_t) d * Cd, C);
             }
         };

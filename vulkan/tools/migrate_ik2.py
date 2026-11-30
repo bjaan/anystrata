@@ -23,7 +23,11 @@ ROOT = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(__file__
 # launcher (namespace ik2vk, implemented in vulkan/src/ik2/kernels/). OVERRIDES carry the
 # wrapper text for kernels whose CUDA parameter is a file-local struct (SegPack): the wrapper
 # decomposes it into primitives so the launcher TU never names the private type.
-PORTED = {"unpack_segments4_kernel", "unpack_segments_kernel"}
+PORTED = {"unpack_segments4_kernel", "unpack_segments_kernel",
+          "gather_f16_16_kernel", "scatter_add_rows_kernel", "combine_prefill_groups"}
+# Kernels whose CUDA grid width (the row count) is NOT an argument: the launch-site rewrite
+# calls the extern launcher directly with the grid prepended (no wrapper emitted).
+PORTED_GRID = {"scatter_add_rows_kernel", "combine_prefill_groups"}
 OVERRIDES = {
     "unpack_segments4_kernel": (
         'extern "C" void ik2vk_unpack_segments(const float* src, int T, float* const dst[6], const int off[7], int n, int vec4);\n'
@@ -98,6 +102,13 @@ def trap_for(name, params):
         if nm in ("", "void"): nm = f"unused_{idx}"
         sig.append(f"{ty} {nm}")
         args.append(nm)
+    if name in PORTED_GRID:
+        # the launch site is rewritten to call the extern launcher with the grid width
+        # prepended; the kernel body disappears but the DECLARATION stays (the call site
+        # needs it in scope; the definition lives in the launcher TU)
+        return "extern \"C\" void ik2vk_{name}(int grid_x, {ps});".format(
+            name=name, ps=", ".join(f"{ty} {nm}" for ty, nm in zip(
+                [s.rsplit(' ', 1)[0] for s in sig], [s.rsplit(' ', 1)[-1] for s in sig])))
     if name in PORTED:
         if name in OVERRIDES:
             return OVERRIDES[name]
@@ -105,7 +116,7 @@ def trap_for(name, params):
         # the wrapper sits inside the migrated file's anonymous namespace, and a nested C++
         # namespace there would not match the launcher TU's global symbol.
         return ("extern \"C\" void ik2vk_{name}({ps});\n"
-                "static void {name}({ps}) {{ ik2vk_{name}({as}); }}"
+                "static void {name}({ps}) {{ ik2vk_{name}({as_}); }}"
                 .format(name=name, ps=", ".join(sig), as_=", ".join(args)))
     sig = [s + " __attribute__((unused))" for s in sig]
     return ("static void {name}({params}) {{ strata::vk_engine::missing(\"ik2::internal::{name}\"); }}"
@@ -117,7 +128,7 @@ def migrate(src_file, out_file, src_name):
     names = []
     for name, params, start, end in sorted(gs, key=lambda g: g[2], reverse=True):
         t = trap_for(name, params)
-        src = src[:start] + (t if t else src[start:end]) + src[end:]
+        src = src[:start] + (t if t is not None else src[start:end]) + src[end:]
         names.append(name)
     # launch sites: name<<< ... >>> (grid args contain nested parens AND 'd->s' arrows, so the
     # non-greedy match to the closing >>> is the safe shape; launches are single-line)
@@ -138,7 +149,25 @@ def migrate(src_file, out_file, src_name):
         if sm and sm != "0":
             sys.exit(f"{src_name}: launch of {m.group(1)} with nonzero shared mem {sm!r}: the trap shape loses it — port by hand")
         return m.group(1) + "("
-    src, n_launch = re.subn(r"\b(\w+)\s*<<<(.*?)>>>\s*\(", drop_launch, src)
+    def drop_launch_grid(m):
+        # PORTED_GRID kernels: the CUDA grid width (the row count) is not an argument — the
+        # launch-site rewrite prepends it so the launcher knows n without the signature.
+        name = m.group(1)
+        args = m.group(2)
+        depth = 0
+        parts, cur = [], ""
+        for ch in args:
+            if ch in "([": depth += 1
+            elif ch in ")]": depth -= 1
+            if ch == "," and depth == 0:
+                parts.append(cur); cur = ""
+            else:
+                cur += ch
+        parts.append(cur)
+        if name in PORTED_GRID and len(parts) >= 1:
+            return "ik2vk_" + name + "((" + parts[0].strip() + "), "
+        return m.group(1) + "("
+    src, n_launch = re.subn(r"\b(\w+)\s*<<<(.*?)>>>\s*\(", lambda mm: drop_launch_grid(mm) if mm.group(1) in PORTED_GRID else drop_launch(mm), src)
     assert "<<<" not in src, [l for l in src.splitlines() if "<<<" in l][:3]
     out = PRELUDE.format(out=out_file.name, src=src_name, n=len(names)) + src
     out_file.write_text(out)

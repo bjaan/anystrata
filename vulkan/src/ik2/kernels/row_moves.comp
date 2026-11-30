@@ -1,0 +1,64 @@
+// ik2_row_moves.comp — the three row-move __global__s of src/ik2/ik2_main.cu behind the
+// migrated forwards (ik2vk_* names, one .comp, the shape word selects):
+//   shape 0 gather_f16_16_kernel (:1399): y16 row r = x16 row idx[r] (CUDA copies uint4s =
+//     8 f16; here one u32 word a thread — the same bytes), grid n x 256;
+//   shape 1 scatter_add_rows_kernel (:1410): out[idx[row]*ld + c] += wr[row] * y[row*C + c]
+//     — CUDA's contract: each token at most once per launch, no two rows collide, so plain
+//     reads/writes are race-free; the fold b += w*a precise (nvcc contracts);
+//   shape 2 combine_prefill_groups (:1831): out[t*C + c] = sum_k weights[rows[t*K+k]] *
+//     y[rows[t*K+k]*C + c] — moe_combine's accumulation with weights indexed by ROW.
+// SRC/DST carry TWO views each (f32 words and f16 pairs) bound to the same arena offset;
+// the launcher binds the unused view as a size-4 dummy of the same span.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer SRC_F32 { float v[]; } bsf;
+layout(std430, binding = 1) readonly buffer SRC_16  { uint  v[]; } bss;
+layout(std430, binding = 2) readonly buffer IDX     { int   v[]; } bidx;
+layout(std430, binding = 3) readonly buffer WR      { float v[]; } bwr;
+layout(std430, binding = 4)          buffer DST_F32 { float v[]; } bdf;
+layout(std430, binding = 5)          buffer DST_16  { uint  v[]; } bdd;
+
+layout(push_constant) uniform PC {
+    uint shape;          // 0 gather, 1 scatter_add, 2 combine_groups
+    uint n, C, K, ld;
+} pc;
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+
+    if (pc.shape == 0u) {                              // gather_f16_16
+        if (row >= pc.n) return;
+        const uint src0 = (uint(bidx.v[row]) * pc.C) >> 1u;
+        const uint dst0 = (row * pc.C) >> 1u;
+        const uint n2 = pc.C >> 1u;                    // words a row
+        for (uint i = tid; i < n2; i += 256u) bdd.v[dst0 + i] = bss.v[src0 + i];
+        return;
+    }
+
+    if (pc.shape == 1u) {                              // scatter_add_rows
+        const float w = bwr.v[row];
+        const uint dst0 = uint(bidx.v[row]) * pc.ld;
+        const uint src0 = row * pc.C;
+        for (uint c = tid; c < pc.C; c += 256u) {
+            precise float p = w * bsf.v[src0 + c];
+            precise float o = bdf.v[dst0 + c] + p;
+            bdf.v[dst0 + c] = o;
+        }
+        return;
+    }
+
+    // shape 2: combine_prefill_groups
+    if (row >= pc.n) return;
+    for (uint c = tid; c < pc.C; c += 256u) {
+        float sum = 0.0;
+        for (uint k = 0u; k < pc.K; ++k) {
+            const uint r = uint(bidx.v[row * pc.K + k]);
+            precise float p = bwr.v[r] * bsf.v[r * pc.C + c];
+            sum += p;
+        }
+        bdf.v[row * pc.C + c] = sum;
+    }
+}
