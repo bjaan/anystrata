@@ -64,7 +64,7 @@ family; the files actually served, with sizes and SHA-256, are in [docs/MODEL-FI
 | | `lfm2moe` | LFM2.5-24B-A2B | ✓ | – | – | – | untried |
 | `anystrata-pack` | `qwen4exp` | Qwen3.8-Flash-Next and its fine-tunes (Coder, Swift 1.5) — pack + MTP directories, GSQ-RCO quants | ✓ | – | ✓ | ✓ | bring-up in progress (Phase 7.1) |
 | `anystrata-gguf-dsv41` | `deepseek41` | DeepSeek-V4.1-Flash-1017 (Strata v0.2.4's engine: four shards, Engram table, DSpark drafter; IQ1_M / IQ2_XXS / IQ2_XS GSQ-RCO) | ✓ | – | – | – | not ported |
-| `anystrata-gguf-ik2` | `inkling2` | **Inkling 2 Mini** (Thinking Machines) — Project Maya's CUDA engine, multimodal: Unsloth GGUFs + `mmproj` vision projector | ✓ (Ampere+) | – | – | – | **not yet ported** |
+| `anystrata-gguf-ik2` | `inkling2` | **Inkling 2 Mini** (Thinking Machines) — Project Maya's CUDA engine, multimodal: Unsloth GGUFs + `mmproj` vision projector | ✓ (Ampere+) | – | – | – | **first generation** (0.22 tok/s, scalar lanes; the port is mid-flight — `vulkan/PORT-STATUS.md` Phase 7.4) |
 | `anystrata-gguf-inkling` | `inkling2_loop` | Inkling 2 Mini, Strata SQ packs (`.strata`) with the built-in DSpark drafter | – | – | – | ✓ (Apple Silicon) | not applicable (Metal engine) |
 | Hy4-Flash | — | Tencent Hy4-Flash, Strata native SQ checkpoints + shared Engram shard ([docs/HY4.md](docs/HY4.md)) | ✓ | – | – | ✓ | not ported |
 
@@ -244,10 +244,14 @@ build-frontend/bin/anystrata --engine anystrata-gguf-inkling -m "$PACK" --alias 
 
 [Inkling SQ packs and tokenizer](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata/tree/04996a1e2c45009b6a04f2af126cb6bdb2ba3587)
 
-**Vulkan**: not yet. The ik2 tree is CUDA-only by its own CMake guard, and its ~100 `__global__` kernels
-(NVFP4/Q5_K/Q6_K/Q8_0 expert lanes, the looped-gate attention, the FP8 KV path) are a port of their own —
-tracked in `vulkan/PORT-STATUS.md` alongside the rest of the engine families. Until then the engine names
-itself and refuses, by name, on a Vulkan build.
+**Vulkan**: in flight, and it answers. The bring-up (Phase 7.4 in `vulkan/PORT-STATUS.md`) links
+Maya's engine whole on the compat layer and has run its FIRST generation on the BC-250:
+`anystrata-gguf-ik2-vk` loads the Unsloth Q4_K_XL file and decodes tokens through the whole
+24-layer looped chain — 23 of its ~100 kernels ported parity-green, every unported path still
+refusing by name. At 0.22 tok/s this is the correctness shape; the expert lanes' register
+paths, the grouped launches and the graphs are the measured speed road (Phase 4.1's
+consolidation history repeats). Build: `make` (the Vulkan tree carries the target); serve with
+the CUDA arm's command line, engine `build-vk/bin/anystrata-gguf-ik2-vk`.
 
 To check tokenization, streamed responses and tool-call round trips on a machine without CUDA:
 `make frontend` then `python3 frontend/tests/inkling_chat.py build-frontend/bin/anystrata "$MODEL"`
