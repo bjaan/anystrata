@@ -1,0 +1,18 @@
+// ik2_softcap.comp — softcap_kernel of src/ik2/ik2_kernels.cu:1817-1820 behind ik2::k::softcap
+// (contract :141): x[i] = cap * tanhf(x[i]/cap), IN PLACE (the logits before sampling). One
+// element per thread, grid(n, 256). The fold precise: the divide then the multiply (CUDA's
+// order; RADV contraction would fma the product back over the quotient).
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer X { float v[]; } bx;
+
+layout(push_constant) uniform PC { uint n; float cap; } pc;
+
+void main() {
+    const uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (i >= pc.n) return;
+    precise float t = tanh(bx.v[i] / pc.cap);
+    bx.v[i] = pc.cap * t;
+}
