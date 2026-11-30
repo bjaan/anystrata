@@ -66,7 +66,7 @@ void experts_gate_up_swiglu(const uint8_t* const* blob, const int* tok, int S, i
         const uint64_t blob_o = hb[sl] - strata_vk_compat::kPtrBias;
         if (blob_o >= arena_used)
             throw std::runtime_error("experts_gate_up_swiglu: blob entry is not an arena offset (host-pinned/cold tier)");
-        const uint64_t span = eb0 + (uint64_t) F * rb_up + 4;
+        const uint64_t span = eb0 + (uint64_t) F * rb_up;
         if (blob_o + span > arena_used)
             throw std::runtime_error("experts_gate_up_swiglu: the expert slot span runs past the arena");
         // orow[0] = sl (the CUDA kernel's h row is the slot): one int into the static scratch

@@ -89,7 +89,7 @@ void experts_gate_up_swiglu_g(const uint8_t* const* blob, const int* n, const in
         const uint64_t blob_o = hb[g] - strata_vk_compat::kPtrBias;   // the table held wrapped pointers
         if (blob_o >= arena_used)
             throw std::runtime_error("experts_gate_up_swiglu_g: blob entry is not an arena offset (host-pinned/cold tier: port the staged lane)");
-        const uint64_t span = eb0 + (uint64_t) F * rb_up + 4;   // +4: the splice-read may touch one word past the last row
+        const uint64_t span = eb0 + (uint64_t) F * rb_up;   // exact: byte_at never reads past the last byte
         if (blob_o + span > arena_used)
             throw std::runtime_error("experts_gate_up_swiglu_g: the expert slot span runs past the arena (pool layout changed)");
         uint64_t h_hi = ho;   // h bytes written by this group: max orow * F * 2 + r

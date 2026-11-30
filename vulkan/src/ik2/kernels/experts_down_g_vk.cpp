@@ -59,7 +59,7 @@ void experts_down_g(const uint8_t* const* blob, const int* n, const int* row, in
         const uint64_t blob_o = hb[g] - strata_vk_compat::kPtrBias + off_down;
         if (blob_o >= arena_used)
             throw std::runtime_error("experts_down_g: blob entry is not an arena offset (host-pinned/cold tier)");
-        const uint64_t span = (uint64_t) C * rb_down + 4;   // +4: the splice-read word past the last row
+        const uint64_t span = (uint64_t) C * rb_down;   // exact: byte_at never reads past the last byte
         if (blob_o + span > arena_used)
             throw std::runtime_error("experts_down_g: the down slice runs past the arena");
         uint64_t y_hi = 0;

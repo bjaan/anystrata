@@ -22,14 +22,14 @@
 shared uint ik2_blk_base;
 
 uint byte_at(uint j) {
-    // alignment-proof: a row base may be 1/2/3 mod 4 (Q6_K 210-byte, IQ3_XXS 98-byte rows);
-    // splice two words. The +1 word reads up to 3 bytes past the declared span — inside the
-    // expert pool slot (the slot holds the down half too), the launcher pads the span by 4.
+    // Alignment-proof by construction, and never touches a word past the last byte it needs:
+    // the byte at absolute index a lives wholly inside word a>>2 (shift 0/8/16/24 — a u32
+    // >> 24 is the top byte, no neighbor word required). A row base may be 2-mod-4 (Q6_K
+    // 210-byte, IQ3_XXS 98-byte rows) and the read still stays inside the declared span —
+    // the piece check measures the DECLARED span, so the launcher must not pad it (measured:
+    // a +4 splice pad crossed the expert pool's piece end by 4 bytes and aborted the run).
     const uint a = ik2_blk_base + j;
-    const uint w = a >> 2u, sh = 8u * (a & 3u);
-    const uint lo = ik2_blocks_v.v[w] >> sh;
-    const uint hi = sh == 0u ? 0u : ik2_blocks_v.v[w + 1u] << (32u - sh);
-    return (lo | hi) & 0xFFu;
+    return (ik2_blocks_v.v[a >> 2u] >> (8u * (a & 3u))) & 0xFFu;
 }
 
 int byte_at_s8(uint j) {

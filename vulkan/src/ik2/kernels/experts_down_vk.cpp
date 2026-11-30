@@ -54,7 +54,7 @@ void experts_down(const uint8_t* const* blob, int S, int ty_down, size_t off_dow
         const uint64_t blob_o = hb[sl] - strata_vk_compat::kPtrBias + off_down;
         if (blob_o >= arena_used)
             throw std::runtime_error("experts_down: blob entry is not an arena offset (host-pinned/cold tier)");
-        const uint64_t span = (uint64_t) C * rb_down + 4;
+        const uint64_t span = (uint64_t) C * rb_down;   // exact: byte_at never reads past the last byte
         if (blob_o + span > arena_used)
             throw std::runtime_error("experts_down: the down slice runs past the arena");
         strata::vk::copy_h2d((void*)(uintptr_t) row_scratch(), &sl, 4, nullptr);
