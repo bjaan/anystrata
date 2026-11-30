@@ -1,0 +1,60 @@
+// ik2_swiglu_cap.comp — swiglu_cap_kernel (:1744, f16 gu) and swiglu_cap_f32_kernel (:1764,
+// f32 gu) of src/ik2/ik2_kernels.cu behind ik2::k::swiglu_cap / swiglu_cap_f32 (contract
+// :114/:120): row r of gu holds gate at [r*2F + c] and up at [r*2F + F + c]; scales sg[r] /
+// su[r]; the fused cap
+//   h[r*F + c] = f2h(gcap * tanhf(g/gcap) * (1/(1+expf(-g))) * ucap * tanhf(u/ucap))
+// with g = gate*sg[r], u = up*su[r] — the SAME fold the group kernel's epilogue runs (the
+// fused gate/up entry skips this pass; this is the separate-pass entry). Element pairs per
+// thread (the packed-word law: one writer per output word — F is even, rows and the whole
+// n*F range stay pair-aligned).
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer GU_F32 { float v[]; } bgf;
+layout(std430, binding = 1) readonly buffer GU_16  { uint  v[]; } bgs;   // f16 pairs
+layout(std430, binding = 2) readonly buffer SG     { float v[]; } bsg;
+layout(std430, binding = 3) readonly buffer SU     { float v[]; } bsu;
+layout(std430, binding = 4)          buffer H16    { uint  v[]; } bh;
+
+layout(push_constant) uniform PC {
+    uint nf;             // n * F elements (even)
+    uint F;
+    uint shape;          // 0 f16 gu, 1 f32 gu
+    float gcap, ucap;
+} pc;
+
+#include "ik2_fp.glslh"
+
+float gu_at(uint idx) {   // element idx of the [n][2F] gu (f16 pairs or f32, by shape)
+    if (pc.shape == 1u) return bgf.v[idx];
+    return ik2_half_bits_to_f(ik2_u16_at(bgs.v[idx >> 1u], idx));
+}
+
+float cap_one(float gate, float up, uint r) {
+    const float g = gate * bsg.v[r];
+    const float u = up * bsu.v[r];
+    precise float th_g = tanh(g / pc.gcap);
+    precise float sg_g = pc.gcap * th_g;
+    precise float e = 1.0 + exp(-g);
+    precise float sgm = sg_g * (1.0 / e);
+    precise float th_u = tanh(u / pc.ucap);
+    precise float su_u = pc.ucap * th_u;
+    precise float hu = sgm * su_u;
+    return hu;
+}
+
+void main() {
+    const uint w0 = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;   // output WORD index
+    const uint nw = pc.nf >> 1u;
+    if (w0 >= nw) return;
+    const uint i = w0 * 2u;
+    const uint r = i / pc.F;
+    const float h0 = cap_one(gu_at(r * 2u * pc.F + (i - r * pc.F)),
+                             gu_at(r * 2u * pc.F + pc.F + (i - r * pc.F)), r);
+    const uint i1 = i + 1u;
+    const uint r1 = i1 / pc.F;
+    const float h1 = cap_one(gu_at(r1 * 2u * pc.F + (i1 - r1 * pc.F)),
+                             gu_at(r1 * 2u * pc.F + pc.F + (i1 - r1 * pc.F)), r1);
+    bh.v[w0] = ik2_f16_rn_bits(h0) | (ik2_f16_rn_bits(h1) << 16u);
+}
