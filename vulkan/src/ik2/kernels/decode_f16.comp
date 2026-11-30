@@ -17,6 +17,7 @@ layout(push_constant) uniform PC { uint type; uint n_total; } pc;
 #include "ik2_decode_value.glslh"
 
 void main() {
+    ik2_blk_base = 0u;   // whole-binding decode (the shared base cell, see the header)
     const uint i0 = gl_GlobalInvocationID.x * 2u;
     if (i0 >= pc.n_total) return;
     uint word = f16_rn_bits(decode_value(pc.type, i0));

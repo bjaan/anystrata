@@ -14,8 +14,22 @@
 
 // byte_at / byte_at_s8 read ONE byte of the blocks buffer (ik2_blocks_v: the including .comp's
 // std430 array of uints — the ushort/ubyte-std430 law, PORT-NOTES).
+// ik2_blk_base (shared): the byte offset of the block run being decoded INSIDE the bound
+// blocks buffer. decode_f16.comp sets 0 (whole binding); the expert dots set the row's byte
+// offset (rows are 4-aligned: NVFP4 36B blocks, Q8_0 34B even-bi pairs, F32 — the same
+// alignment CUDA's u32 reads of these rows assume). A mutable global is illegal in Vulkan
+// GLSL; shared is the legal per-workgroup cell.
+shared uint ik2_blk_base;
+
 uint byte_at(uint j) {
-    return (ik2_blocks_v.v[j >> 2u] >> (8u * (j & 3u))) & 0xFFu;
+    // alignment-proof: a row base may be 1/2/3 mod 4 (Q6_K 210-byte, IQ3_XXS 98-byte rows);
+    // splice two words. The +1 word reads up to 3 bytes past the declared span — inside the
+    // expert pool slot (the slot holds the down half too), the launcher pads the span by 4.
+    const uint a = ik2_blk_base + j;
+    const uint w = a >> 2u, sh = 8u * (a & 3u);
+    const uint lo = ik2_blocks_v.v[w] >> sh;
+    const uint hi = sh == 0u ? 0u : ik2_blocks_v.v[w + 1u] << (32u - sh);
+    return (lo | hi) & 0xFFu;
 }
 
 int byte_at_s8(uint j) {
@@ -107,6 +121,7 @@ const uint kQ8_0 = 8u, kQ5_K = 13u, kQ6_K = 14u, kIQ3_XXS = 18u, kIQ4_XS = 23u, 
 // decode_value (ik2_kernels.cu:2007) with every step marked precise: the CUDA host
 // reference (host_decode.cpp) evaluates the same expression tree without contraction.
 float decode_value(uint type, uint v) {
+    // reads bytes at ik2_block_base + the block layout of v
     if (type == kNVFP4) {
         const int kv[16] = int[16](0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
         const uint b0 = (v / 64u) * 36u;

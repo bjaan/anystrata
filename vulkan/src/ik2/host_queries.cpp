@@ -51,6 +51,13 @@ size_t attn_decode_mma_scratch(int H, int n_split) { return (size_t) n_split * k
 // ik2_kernels.cu:5436, verbatim (kCandPer :5435 = 8192 values a histogram block, kCandBins :1891 = 1024).
 size_t cand_scratch(int n) { return (size_t) ((n + 8191) / 8192) * 1024; }
 
+// ik2_kernels.cu:5523 — the tensor-core expert path's eligibility predicate. False on this
+// backend by law, not by omission: the mma lanes (grouped_expert_mma / experts_mma_*) are
+// unported, and answering false sends the engine down the scalar row_dot group path this
+// port already runs green (the native_q8_0_packed_eligible precedent, PORT-STATUS row 45:
+// the plain lane answers, the tensor lane stays a named trap).
+bool experts_mma_fits(int, int, int, int, int) { return false; }
+
 // ik2_kernels.cu: the setter of the grouped-tensor-product gate. The flag's only consumers are
 // the grouped mma launchers (CUDA tensor cores); on this backend those launches land on their
 // named traps, so storing the flag verbatim is the complete honest arm — the engine's config

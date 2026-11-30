@@ -1,0 +1,103 @@
+// ik2_experts_gate_up_swiglu_g.comp — experts_gate_up_swiglu_g_kernel of
+// src/ik2/ik2_kernels.cu:3448-3469 + experts_gate_up_swiglu_g_run (:3381-3410) +
+// row_dot_multi's SCALAR arm (:3105: acc[t] += decode_value(type, w, i) * x[i], i = lane
+// += 32, then the wsum32 tail) — the CUDA build's own fallback path, which covers every
+// weight format the model uses (NVFP4 40 / Q8_0 8 / F32 0) through the decode_value
+// transcription this tree already proved bit-exact (ik2_decode_f16_vk_parity: 573,440
+// values, zero diffs). The fast per-format register arms (:3007/:3022, different fold
+// ORDER) are the measured perf pass after first token — the mmvq slots-fusion history;
+// the h outputs score at the CUDA test's own f16 band (2e-3/1e-4), which absorbs the
+// accumulation-order difference by three orders.
+//
+// One GROUP per launch (the launcher resolves the CUDA device-pointer blob table host-side
+// through the staged d2h lane — positional bindings, no u64 deref in GLSL; poly's expert-
+// slots precedent). Workgroup 128 = 4 warps (kGroupWarps); warp w takes the F rows
+// r = (blockIdx.x*4 + w)*2 + j, j < kGroupSwigluRows = 2; lane 0 folds the fused SwiGLU-cap
+//   h[orow*F + r] = f2h(gcap*tanhf(g/gcap) * (1/(1+expf(-g))) * ucap*tanhf(u/ucap))
+// with g = og*sg[orow], u = ou*su[orow] (precise marks: CUDA's left fold, no RADV
+// contraction across the product chain). wsum32 = the exact xor butterfly; force_subgroup32.
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer BLOB { uint v[]; } ik2_blocks_v;   // decode_value's blocks buffer (one group's expert)
+layout(std430, binding = 1) readonly buffer X    { float v[]; } bx;            // token rows [S][C] f32
+layout(std430, binding = 2) readonly buffer TOK  { int v[]; } bt;              // tok[kGroupMax]: the x row per slot
+layout(std430, binding = 3) readonly buffer OROW { int v[]; } bo_;             // orow[kGroupMax]: the h row per slot
+layout(std430, binding = 4) readonly buffer SG   { float v[]; } bsg;           // gate scales per row (dummy when 0)
+layout(std430, binding = 5) readonly buffer SU   { float v[]; } bsu;           // up scales per row
+layout(std430, binding = 6)          buffer H16  { uint v[]; } bh;             // f16 hidden rows [rows][F]
+
+layout(push_constant) uniform PC {
+    uint ng;                 // tokens in this group (1..8)
+    uint C, F;
+    uint ty_gate, ty_up;     // ggml type ids (40 NVFP4, 8 Q8_0, 0 F32)
+    uint eb0;                // gate|up split: byte offset of the up half
+    uint rb_gate, rb_up;     // row strides in bytes
+    uint has_sg, has_su;
+    float gcap, ucap;
+} pc;
+
+#include "ik2_fp.glslh"
+#include "ik2_decode_value.glslh"   // decode_value over ik2_blocks_v (the BLOB binding)
+
+float wsum32(float v) {
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+// row_dot_multi scalar arm for one (row-base, type, token) triple
+float row_dot(uint type, uint wbase, uint t) {
+    ik2_blk_base = wbase;          // decode_value reads at the row's byte base
+    float acc = 0.0;
+    const uint lane = gl_LocalInvocationID.x & 31u;
+    const uint xr = uint(bt.v[t]) * pc.C;
+    for (uint i = lane; i < pc.C; i += 32u) {
+        const float wv = decode_value(type, wbase + i);
+        precise float p = bx.v[xr + i] * wv;
+        acc += p;
+    }
+    return wsum32(acc);
+}
+
+void main() {
+    const uint warp = gl_LocalInvocationID.x >> 5u;
+    const uint lane = gl_LocalInvocationID.x & 31u;
+    for (uint j = 0u; j < 2u; ++j) {
+        const uint r = (gl_WorkGroupID.x * 4u + warp) * 2u + j;
+        if (r >= pc.F) break;
+        const uint wg_base = r * pc.rb_gate;
+        const uint wu_base = pc.eb0 + r * pc.rb_up;
+        // row_dot is a WHOLE-WARP fold (wsum32 needs every lane active — CUDA's
+        // row_dot_multi too); only the SwiGLU-cap write is lane 0's.
+        float og[8], ou[8];
+        for (uint t = 0u; t < pc.ng; ++t) {
+            og[t] = row_dot(pc.ty_gate, wg_base, t);
+            ou[t] = row_dot(pc.ty_up, wu_base, t);
+        }
+        if (lane == 0u) {
+            for (uint t = 0u; t < pc.ng; ++t) {
+                const uint srow = uint(bo_.v[t]);
+                const float g = og[t] * (pc.has_sg != 0u ? bsg.v[srow] : 1.0);
+                const float u = ou[t] * (pc.has_su != 0u ? bsu.v[srow] : 1.0);
+                // CUDA :3406 left fold: gcap*tanhf(g/gcap) * sigmoid(g) * ucap*tanhf(u/ucap)
+                precise float tg = tanh(g / pc.gcap);
+                precise float sg_ = pc.gcap * tg;
+                precise float e = 1.0 + exp(-g);
+                precise float sgm = sg_ * (1.0 / e);
+                precise float tu = tanh(u / pc.ucap);
+                precise float sum_ = pc.ucap * tu;
+                precise float hu = sgm * sum_;
+                const uint hw = (srow * pc.F + r) >> 1u;      // f16 pair word
+                const uint bits = ik2_f16_rn_bits(hu);
+                if (((srow * pc.F + r) & 1u) == 0u) bh.v[hw] = (bh.v[hw] & 0xFFFF0000u) | bits;
+                else                                 bh.v[hw] = (bh.v[hw] & 0x0000FFFFu) | (bits << 16u);
+            }
+        }
+    }
+}

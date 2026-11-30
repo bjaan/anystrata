@@ -1,0 +1,73 @@
+// ik2_experts_down_g.comp — experts_down_g_kernel of src/ik2/ik2_kernels.cu:3471-3485 +
+// experts_down_g_run (:3413-3427): the down projection of one group — row_dot_multi over the
+// f16 hidden rows h (xs[t] = h + orow[t]*F, the xval<uint16_t> reads) against the expert's
+// down weights (type NVFP4/Q8_0/F32, scalar decode_value arm — the same correctness-first
+// route as the gate/up port; the register lanes and the f16-dot fast arms are the measured
+// perf pass). Warp w takes the C rows row = (bx*4 + w)*kGroupRows + j, j < 4 (kGroupRows);
+// lane 0 writes y[orow[t]*C + row] for each token slot.
+//
+// The f16 x reads: h16 is a uint-word binding; xval<uint16_t>(p, i) = h2f(p[i]) (:2947ff) —
+// ik2_f16_pair_at unpacks one element. force_subgroup32; wsum32 the exact butterfly.
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer BLOB { uint v[]; } ik2_blocks_v;   // this group's expert: down rows at off_down
+layout(std430, binding = 1) readonly buffer H16  { uint v[]; } bh;             // hidden rows [rows][F] f16
+layout(std430, binding = 2) readonly buffer OROW { int v[]; } bo_;             // orow[kGroupMax]
+layout(std430, binding = 3)          buffer Y    { float v[]; } by;            // [rows][C] f32
+
+layout(push_constant) uniform PC {
+    uint ng;
+    uint C, F;
+    uint ty_down;
+    uint rb_down;              // down row stride bytes
+} pc;
+
+#include "ik2_fp.glslh"
+#include "ik2_decode_value.glslh"
+
+float wsum32(float v) {
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+float h_at(uint t, uint i) {   // xval<uint16_t>: h[orow[t]*F + i]
+    const uint p = (uint(bo_.v[t]) * pc.F + i) >> 1u;
+    return ik2_half_bits_to_f(ik2_u16_at(bh.v[p], uint(bo_.v[t]) * pc.F + i));
+}
+
+float row_dot_f16x(uint type, uint wbase, uint t) {
+    ik2_blk_base = wbase;
+    float acc = 0.0;
+    const uint lane = gl_LocalInvocationID.x & 31u;
+    for (uint i = lane; i < pc.F; i += 32u) {
+        const float wv = decode_value(type, i);
+        precise float p = h_at(t, i) * wv;
+        acc += p;
+    }
+    return wsum32(acc);
+}
+
+void main() {
+    const uint warp = gl_LocalInvocationID.x >> 5u;
+    const uint lane = gl_LocalInvocationID.x & 31u;
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint row = (gl_WorkGroupID.x * 4u + warp) * 4u + j;
+        if (row >= pc.C) break;
+        const uint wbase = row * pc.rb_down;
+        float outv[8];
+        for (uint t = 0u; t < pc.ng; ++t) outv[t] = row_dot_f16x(pc.ty_down, wbase, t);
+        if (lane == 0u) {
+            for (uint t = 0u; t < pc.ng; ++t) {
+                precise float o = outv[t];
+                by.v[uint(bo_.v[t]) * pc.C + row] = o;
+            }
+        }
+    }
+}

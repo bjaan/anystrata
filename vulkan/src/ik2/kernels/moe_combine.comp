@@ -1,0 +1,27 @@
+// ik2_moe_combine.comp — moe_combine_f32_kernel of src/ik2/ik2_kernels.cu:1792 (the CUDA
+// body): out[t*C + c] = (add ? out + : ) sum_k wt[t*K + k] * y[inv[t*K + k]*C + c]. One
+// element per thread, grid(T*C, 256); the fold is the CUDA loop's left-to-right (precise).
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Y   { float v[]; } by;
+layout(std430, binding = 1) readonly buffer INV { int   v[]; } bi;
+layout(std430, binding = 2) readonly buffer WT  { float v[]; } bw;
+layout(std430, binding = 3)          buffer OUT { float v[]; } bo;
+
+layout(push_constant) uniform PC { uint TC, K, C, add; } pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.TC) return;
+    const uint t = i / pc.C, c = i - t * pc.C;
+    float a = 0.0;
+    for (uint k = 0u; k < pc.K; ++k) {
+        const uint row = uint(max(bi.v[t * pc.K + k], 0));
+        precise float p = bw.v[t * pc.K + k] * by.v[row * pc.C + c];
+        a += p;
+    }
+    if (pc.add != 0u) { precise float o = bo.v[i] + a; bo.v[i] = o; }
+    else              bo.v[i] = a;
+}

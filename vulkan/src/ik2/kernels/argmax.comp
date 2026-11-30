@@ -1,0 +1,92 @@
+// ik2_argmax.comp — the argmax_sum family of src/ik2/ik2_kernels.cu:4064-4168:
+// argmax_sum_part_kernel<SINGLE_BLOCK> (:4097) and argmax_final_kernel (:4144). CUDA keeps
+// the per-block partials in __device__ globals g_argmax_v/g_argmax_i [kArgmaxMaxPartials];
+// the runtime has no device-global image, so the partials live in an arena scratch buffer
+// the launcher owns (static, one per process — the same lifetime CUDA's global has):
+// [0 .. B) values, [B .. 2B) indices. argmax_better's tie rule (greater value; equal value
+// takes the LOWER index) and the block reduce (butterfly, then per-warp bv/bi, then warp-0
+// butterfly over nw lanes) transcribe exactly. force_subgroup32.
+//
+// arm 0 = part (flags bit 1 = SINGLE_BLOCK: write out[0]=idx directly; else partials),
+// arm 1 = final (r = blockIdx: reduce n_partials entries -> out[r]).
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer A  { float v[]; } ba;
+layout(std430, binding = 1) readonly buffer B  { float v[]; } bb;   // dummy (size 4) when null
+layout(std430, binding = 2) readonly buffer C  { float v[]; } bc;   // dummy when null
+layout(std430, binding = 3)          buffer OUT { int   v[]; } bo;
+layout(std430, binding = 4)          buffer PART { float v[]; } bp; // values then indices (arm 0 partials; arm 1 reads)
+
+layout(push_constant) uniform PC {
+    uint arm;            // 0 part, 1 final
+    uint n;              // elements (arm 0) / n_partials (arm 1)
+    uint stride_partials;
+    uint flags;          // arm 0: 1 has_b, 2 has_c, 4 single_block; out row r = wg (arm 1)
+} pc;
+
+shared float bv[8];
+shared int bi[8];
+
+// argmax_better (:4068)
+void better(float v, uint i, inout float best, inout uint idx) {
+    if (v > best || (v == best && i < idx)) { best = v; idx = i; }
+}
+
+// argmax_block_reduce (:4072): the pair butterfly, then per-warp partials, then warp 0's
+// butterfly over nw lanes; the result lands in lane 0 (callers check threadIdx==0).
+void block_reduce(inout float best, inout uint idx) {
+    const uint tid = gl_LocalInvocationID.x;
+    for (uint o = 16u; o >= 1u; o >>= 1u) {
+        const float ob = subgroupShuffleXor(best, o);
+        const uint oi = subgroupShuffleXor(idx, o);
+        better(ob, oi, best, idx);
+    }
+    barrier();
+    const uint lane = tid & 31u, warp = tid >> 5u;
+    if (lane == 0u) { bv[warp] = best; bi[warp] = int(idx); }
+    barrier();
+    if (warp == 0u) {
+        const uint nw = 256u >> 5u;
+        best = lane < nw ? bv[lane] : -uintBitsToFloat(0x7F800000u);
+        idx = lane < nw ? uint(bi[lane]) : 0x7FFFFFFFu;
+        for (uint o = 16u; o >= 1u; o >>= 1u) {
+            const float ob = subgroupShuffleXor(best, o);
+            const uint oi = subgroupShuffleXor(idx, o);
+            better(ob, oi, best, idx);
+        }
+    }
+}
+
+float val_at(uint i) {
+    float s = ba.v[i];
+    if ((pc.flags & 1u) != 0u) s += bb.v[i];
+    if ((pc.flags & 2u) != 0u) s += bc.v[i];
+    return s;
+}
+
+void main() {
+    const uint gtid = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    const uint gstride = gl_NumWorkGroups.x * 256u;
+    float best = -uintBitsToFloat(0x7F800000u);
+    uint idx = 0x7FFFFFFFu;
+
+    if (pc.arm == 0u) {
+        for (uint v = gtid; v < pc.n; v += gstride) better(val_at(v), v, best, idx);
+        block_reduce(best, idx);
+        if (gl_LocalInvocationID.x == 0u) {
+            if ((pc.flags & 4u) != 0u) bo.v[0] = int(idx);
+            else { bp.v[gl_WorkGroupID.x] = best; bp.v[pc.stride_partials + gl_WorkGroupID.x] = float(int(idx)); }
+        }
+        return;
+    }
+
+    // final: this block reduces its row's partials (stride = stride_partials; row = wg.x)
+    const uint base = gl_WorkGroupID.x * pc.stride_partials;
+    for (uint j = gl_LocalInvocationID.x; j < pc.n; j += 256u)
+        better(bp.v[base + j], uint(bp.v[pc.stride_partials + base + j]), best, idx);
+    block_reduce(best, idx);
+    if (gl_LocalInvocationID.x == 0u) bo.v[gl_WorkGroupID.x] = int(idx);
+}

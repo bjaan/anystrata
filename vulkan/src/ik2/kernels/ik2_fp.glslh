@@ -7,8 +7,7 @@
 //    branch is what Maya's sm86 builds (the A6000/3090 validation) actually ran, so it is the
 //    reference behavior for this port; the >= 890 hardware-convert arm would differ in NaN
 //    payloads only.
-// Include AFTER the std430 blocks it may reference; safe to include twice? No: #pragma once.
-#pragma once
+// Include AFTER the std430 blocks it may reference. GLSL include guard (glslc warns on #pragma once).
 
 float ik2_bits_to_f(uint u) { return uintBitsToFloat(u); }
 

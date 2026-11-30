@@ -52,7 +52,7 @@ HOST_DEFINED = {"ik2::k::block_values", "ik2::k::block_bytes", "ik2::k::decode_h
 # arithmetic, no kernel body): emitted by the contract headers but never trapped — the pack
 # roster's PORTED rule, applied at generation so no trap member shadows the definition.
 HOST_ARMED = {"ik2::k::attn_flash_splits", "ik2::k::attn_decode_mma_blocks", "ik2::k::attn_decode_mma_scratch",
-              "ik2::k::cand_scratch", "ik2::k::enable_grouped_tensor_products"}
+              "ik2::k::cand_scratch", "ik2::k::enable_grouped_tensor_products", "ik2::k::experts_mma_fits"}
 # The contract names with a real Vulkan launcher in vulkan/src/ik2/kernels/ (ported+parity-green):
 # never trapped — the launcher lib sits BEFORE the stubs on the link (the per-kernel recipe, step 5).
 # Flip a name in here as its .comp lands and its parity test goes green.
@@ -62,7 +62,13 @@ PORTED = {"ik2::k::to_f16", "ik2::k::decode_f16", "ik2::k::rms", "ik2::k::rms_f1
               "ik2::k::attn_multi_f16", "ik2::k::attn_decode_f16",
               "ik2::k::gate_mul", "ik2::k::gate_mul_f16",
               "ik2::k::attn_res", "ik2::k::attn_res_jobs", "ik2::k::attn_res_rms_f16",
-              "ik2::k::route"}
+              "ik2::k::route",
+              "ik2::k::experts_gate_up_swiglu_g",
+              "ik2::k::experts_down_g",
+              "ik2::k::moe_combine_f32",
+              "ik2::k::argmax_sum",
+              "ik2::k::experts_gate_up_swiglu",
+              "ik2::k::experts_down"}
 
 def ast_of(header):
     tu = tempfile.NamedTemporaryFile("w", suffix=".cpp", delete=False)
