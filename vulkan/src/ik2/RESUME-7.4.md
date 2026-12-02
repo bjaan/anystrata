@@ -17,7 +17,37 @@ vulkan/PORT-STATUS.md "Phase 7.4". The prep_qkv_r pause item is DONE (parity gre
 the uint2 word-pair stride bug it caught is recorded in that commit).
 
 ## Next legs, in order
-0. RE-MEASURE PPL ON THE OLD-LAYOUT FILE (in flight): the 2026-11-23 root re-cut renamed
+0. THE LOOP WIRING BUG (the open item). State: the old-layout file
+   (models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL-old.gguf, sha256
+   e62d463c...f4de15 = upstream's validated file, loop keys present, "48 layer
+   visits" printed, no trap fires, exit 0) teacher-forces to PPL 15672 / top-1
+   4/168 vs the CUDA oracle's 6.426442 / 168/168. The new-layout file's
+   non-looped 24-visit run scores 299 — EXPECTED (half the depth), so the base
+   forward is NOT proven wrong; the loop path is the bug.
+   What is PROVEN correct (parity-green): every kernel the looped path touches
+   — loop_gates dots+apply (n=1/3, T=1/8), loop_gate_mix/blend (the chunk path
+   the 399-token prefill uses, T>=32), attn_res_jobs BIT-identical to per-job
+   attn_res at jobs=24, conv4/rms/route/experts/attn family. The pass-0 visits
+   are bit-identical between the two files' dumps (determinism + shared path).
+   Static review PASSED: the lp_query_all row interleave (q_i,k_i,v_i,moe_i per
+   layer, msg stride 4C, jobs nq=2 pairing), the gated read msg + (l-core0)*4C,
+   the D2D compat lane's ordering (drain per move).
+   REMAINING SUSPECTS (engine-side, in order): (a) the lp_pre/lp_bank save-
+   restore bookkeeping in fast_token_launches/forward (nb/nb_pre/n_bank around
+   the pass boundary — instrument by dumping W.lp_bank rows at each pass and
+   comparing against the reference message the CUDA test's double fold gives);
+   (b) the gated path's ResStates bank CONTENT (blk(i) rows: the gated attn_res
+   reads nb+1 states — verify nb equals the pre-core row count at pass>0);
+   (c) IK2_HOST=mmap tier: verify the expert pool slots hold the RIGHT bytes at
+   pass>0 (the mmap arm reads where the files are mapped — one wrong slot
+   mapping would poison every expert call; a cheap check: IK2_HOST=pinned vs
+   mmap PPL — if pinned differs, the mmap lane is the bug).
+   Fastest first probe: (c) — one env flip, no code:
+     IK2_HOST=pinned IK2_FLASH=0 ... --tokens @/tmp/full.ids --gen 0 --dump DIR
+   (pinned needs ~17.6 GB host: this box has 15 — expect OOM-ish; if it runs,
+   compare PPL). Then (a): add an IK2_DUMP_MSG env arm in main.cu at the pass
+   boundary writing lp_bank + lp_msg rows, score them against the reference.
+0b. RE-MEASURE PPL ON THE OLD-LAYOUT FILE (in flight): the 2026-11-23 root re-cut renamed
    the loop metadata (block_count 48->24, num_loops->loop.count) and Maya's reader misses
    it — the engine silently ran 24 visits instead of 48 (PPL 299 vs the CUDA oracle's
    6.426442). Old_Support/Inkling-2-Mini-UD-Q4_K_XL.gguf_file (downloading to
