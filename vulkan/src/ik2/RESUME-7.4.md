@@ -17,10 +17,19 @@ vulkan/PORT-STATUS.md "Phase 7.4". The prep_qkv_r pause item is DONE (parity gre
 the uint2 word-pair stride bug it caught is recorded in that commit).
 
 ## Next legs, in order
+0. RE-MEASURE PPL ON THE OLD-LAYOUT FILE (in flight): the 2026-11-23 root re-cut renamed
+   the loop metadata (block_count 48->24, num_loops->loop.count) and Maya's reader misses
+   it — the engine silently ran 24 visits instead of 48 (PPL 299 vs the CUDA oracle's
+   6.426442). Old_Support/Inkling-2-Mini-UD-Q4_K_XL.gguf_file (downloading to
+   models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL-old.gguf) carries the layout
+   upstream validated. Gate: teacher-forced PPL ~= 6.43, top-1 168/168 on
+   bench/inkling/cases.json's ledger — the local pin, no CUDA box needed:
+     python3 (the PPL script pattern in this session) with
+     --tokens @full.ids --gen 0 --dump DIR, then nll over targets at rows len(p)-1+j.
+   If PPL lands near 6.43: the port is TRUE and the greedy pin (leg 1) can proceed.
 1. PIN THE ANSWER (the formal gate): the same tokens through the CUDA engine on a CUDA box
    (bench/inkling/parity.py's method) and pin the generated-id line as this engine's canary
-   (docs/CANARY.md pattern). Expect divergence only at scalar-vs-register fold orders; the
-   fork's bar is the teacher-forced harness, not bits.
+   (docs/CANARY.md pattern).
 2. SERVE IT: PROVEN END TO END except the engine's next named demand. The front end
    (build-frontend/bin/anystrata — the Vulkan tree has no front end) + engine serve works:
    /health loaded=true, the Inkling typed-block template renders, a chat request reaches

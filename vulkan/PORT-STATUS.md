@@ -1135,6 +1135,27 @@ graphs. The generated token sequence must next be pinned against the CUDA engine
 on a CUDA box (bench/inkling/parity.py's method) — that is Phase 7.4's formal
 correctness gate, the fork's canary law for this engine family.
 
+### PPL root cause (2026-11-28): the file layout, not the port
+
+Teacher-forcing the CUDA test's own ledger case (bench/inkling/cases.json: 231 prompt
++ 168 gold ids, --dump logprobs.f32) on the BC-250 gave PPL 299 / top-1 18/168 against
+the CUDA oracle's 6.426442 / 168/168 — investigated, and the engine was right to be
+wrong: Unsloth re-cut the root GGUFs on 2026-11-23 for mainline llama.cpp
+(arch inkling2_loop), RENAMING the loop metadata to loop.count/start/end = 3/6/18 with
+block_count = 24 WEIGHT LAYERS. Maya's engine (and ik2_main.cu's reader, kept verbatim)
+reads inkling2.num_loops / loop.core_start / loop.core_end with block_count = VISITS
+(48). The new file's block_count=24 + absent loop keys = n_pass 1: the looped core
+never looped, 24 visits instead of 48 — silently. The Old_Support/ copies preserve the
+layout upstream validated (verified from the first 40 MB: inkling2.block_count = 48,
+num_loops = 3, core_start = 6, core_end = 18, gate_rank = 64); the port is being
+re-measured against Inkling-2-Mini-UD-Q4_K_XL-old.gguf.
+PORT-CONSEQUENCE: the PPL check (--dump + cases.json targets) is this engine's local
+correctness gate — cheap, no CUDA box, and it caught what token-sampling alone could
+not (a looping answer read as 'model is weak'; PPL 299 read as 'the math is wrong').
+Upstream-gap note for the CUDA tree (not our edit to make unasked): the reader should
+die on an inkling2_loop file that has loop.count but no num_loops, instead of running
+24 visits silently.
+
 Model files: /home/bert/models/Inkling-2-Mini-GGUF/ (Unsloth UD-Q4_K_XL 17.6 GB sha256
 e6427665...f3cd3, UD-IQ2_XXS 8.49 GB sha256 2f953a44...c544, mmproj-F16 3bff75ff...c5f — all
 three verified against the HF LFS oids 2026-11-27). The front end already serves the tokenizer/
