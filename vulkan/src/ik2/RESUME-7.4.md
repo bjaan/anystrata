@@ -16,6 +16,37 @@ ctest 26/26 (nine new ik2 parity entries). 23 kernels ported parity-green; roste
 vulkan/PORT-STATUS.md "Phase 7.4". The prep_qkv_r pause item is DONE (parity green;
 the uint2 word-pair stride bug it caught is recorded in that commit).
 
+## State at session end 2 (2026-11-28)
+- ctest 31/31 green; 30 kernels ported parity-green; roster 59 contract traps +
+  6 internal. The full trap list is printed by:
+    grep -o 'missing("ik2::k::[a-z_0-9]*"' vulkan/src/ik2/stubs_gen.cpp | sed 's/.*::k:://;s/"//' | sort
+  INTERNAL traps: grep -o 'ik2::internal::[a-z_0-9]*' vulkan/src/ik2/{main,draft}_vk.cpp | sed 's/.*:://' | sort -u
+- USER DIRECTIVES: (1) check the loop inference first — done, see the bug item;
+  (2) complete the port of ALL GPU kernels — batch 1 was mid-flight: the CUDA
+  bodies for rms_multi (== rms per vector, dispatch n launches — bit-exact by
+  CUDA's own test law :1235), rope_neox (64 threads, powf+sincosf — mind the
+  glslc sin/cos wrap law for large angles: pos up to 1e6 * inv => use the
+  head_norm_rope.comp Cody-Waite recipe), add, to_bf16/silu_mul_bf16 (f2bf_rn),
+  mix_rms (bsum tree + rsqrtf law), to_f16_limbs (hi/lo pair, n*2 output),
+  gather_f16 (elementwise f2h of x[idx[i/C]*C+i%C]) were READ (ik2_kernels.cu
+  lines quoted in git history of this file's commits) but NOT yet written as
+  .comp files. Batch 1 needs NO parity-test rebuild of existing kernels; each
+  new .comp + launcher + ctest entry, flip gen_ik2_stubs.py PORTED, regenerate.
+- Files on disk (models/Inkling-2-Mini-GGUF/): Q4_K_XL-old.gguf sha256
+  e62d463c...f4de15 (= upstream's validated file, loop keys present),
+  Q4_K_XL.gguf (new layout, loop-blind), IQ3_XXS-old.gguf 11.66 GB (DOWNLOADED,
+  the user's chosen full-residency bring-up quant — experts NVFP4+IQ types per
+  the survey: verify its expert types decode before trusting a run), IQ2_XXS
+  (root, IQ1_S experts: the CUDA engine REFUSES it — dead end), mmproj-F16.
+- The pinned-arm PPL experiment (probe c) was still loading experts when the
+  session ended (/tmp/ppl-pin.log); the PPL script is
+  /home/bert/.hermes/cache/scratch/ik2_ppl.py (recreate if /tmp swept).
+- Serve line that works (new kernels in): see item 2 below.
+- Two branches unpushed: inkling2-upstream (merge + README + front-end arch
+  fix) and inkling2-vk (all of Phase 7.4). Push needs the user's go; merge to
+  main additionally needs post-restart-verify.sh re-run green (compat headers
+  + vk_blas changed).
+
 ## Next legs, in order
 0. THE LOOP WIRING BUG (the open item). State: the old-layout file
    (models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL-old.gguf, sha256
