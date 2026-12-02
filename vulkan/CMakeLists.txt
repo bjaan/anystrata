@@ -1170,6 +1170,13 @@ target_compile_options(ik2_swiglu_cap_vk_parity PRIVATE -mf16c)
 target_link_libraries(ik2_swiglu_cap_vk_parity PRIVATE strata_vk_kernel_ik2_swiglu_cap strata_vk_runtime strata_vk_compat)
 add_test(NAME ik2_swiglu_cap_vk_parity COMMAND ik2_swiglu_cap_vk_parity)
 
+add_executable(ik2_experts_g_vk_parity src/tests/ik2_experts_g_vk_parity.cpp)
+target_include_directories(ik2_experts_g_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(ik2_experts_g_vk_parity PRIVATE -mf16c)
+target_link_libraries(ik2_experts_g_vk_parity PRIVATE strata_vk_kernel_ik2_experts_gate_up_swiglu_g strata_vk_runtime strata_vk_compat
+  strata_vk_ik2_stubs)   # host_decode.o: the block tables (the decode parity precedent)
+add_test(NAME ik2_experts_g_vk_parity COMMAND ik2_experts_g_vk_parity)
+
 add_executable(ik2_softcap_vk_parity src/tests/ik2_softcap_vk_parity.cpp)
 target_include_directories(ik2_softcap_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(ik2_softcap_vk_parity PRIVATE strata_vk_kernel_ik2_softcap strata_vk_runtime strata_vk_compat)

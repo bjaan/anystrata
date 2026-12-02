@@ -99,9 +99,9 @@ void nvfp4_lane(uint wbase, uint t, inout float acc) {
         // decode_nvfp4_wv order: wv[0..3] low nibbles of bytes 0..3, wv[4..7] of bytes 4..7,
         // wv[8..11] high nibbles of bytes 0..3, wv[12..15] of bytes 4..7
         const float wa = float(kv[int(q0 & 0xFu)]),        wb = float(kv[int(q0 >> 8u & 0xFu)]);
-        const float wc = float(kv[int(q0 >> 16u & 0xFu)]), wd = float(kv[int(q0 >> 24u)]);
+        const float wc = float(kv[int(q0 >> 16u & 0xFu)]), wd = float(kv[int((q0 >> 24u) & 0xFu)]);
         const float we = float(kv[int(q1 & 0xFu)]),        wf = float(kv[int(q1 >> 8u & 0xFu)]);
-        const float wg = float(kv[int(q1 >> 16u & 0xFu)]), wh = float(kv[int(q1 >> 24u)]);
+        const float wg = float(kv[int(q1 >> 16u & 0xFu)]), wh = float(kv[int((q1 >> 24u) & 0xFu)]);
         const float wi = float(kv[int(q0 >> 4u & 0xFu)]),        wj = float(kv[int(q0 >> 12u & 0xFu)]);
         const float wk = float(kv[int(q0 >> 20u & 0xFu)]),       wl = float(kv[int(q0 >> 28u)]);
         const float wm = float(kv[int(q1 >> 4u & 0xFu)]),        wn = float(kv[int(q1 >> 12u & 0xFu)]);
