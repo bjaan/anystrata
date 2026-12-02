@@ -1,0 +1,79 @@
+// ik2_loop_apply.comp — loop_gate_apply_kernel<0,false or true> of src/ik2/ik2_kernels.cu:1867-1895
+// (arm 2 of the loop_gates pair; ik2_loop_dots.comp is the first; the engine takes the Rank=0
+// template without IK2_GATE_TILE, threads = kBlk = 256). A block 256 channels of a (gate j,
+// token t): sh_g[r] = rx*o[2r] + rm*o[2r+1] (rx/rm: 1/sqrt of the row sums — the recorded
+// rsqrtf law), then per channel f = sum_r F[r*C+c]*gv, gn likewise (CUDA's f += w*gv under
+// -fmad = fma chains), and y = fma(tanh(gn), m, (1-tanh(f)) * x) — CUDA's exact grouping
+// ((1.0f - tanhf(f)) * x + tanhf(gn) * m): the product of the first addend bare, the second
+// contracted (a += b*c with fmad on = FADD then FFMA — the source is x + tanh*m, so the
+// multiply-accumulate contracts; the (1-t)*x is two ops, t sub then mul).
+// Compact (f16 gate weights widened to their exact f32: bits<<16) selected by the launcher
+// with the same all-or-nothing rule as CUDA's loop_gates wrapper (:5399).
+// sc layout from the dots arm: [(j*T + t)*(2R+2)]. x may alias y (CUDA's note): the reads
+// happen before this thread's single write of the same element — safe per element.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0)  readonly buffer X0 { float v[]; } x0;
+layout(std430, binding = 1)  readonly buffer X1 { float v[]; } x1;
+layout(std430, binding = 2)  readonly buffer X2 { float v[]; } x2;
+layout(std430, binding = 3)  readonly buffer M0 { float v[]; } m0;
+layout(std430, binding = 4)  readonly buffer M1 { float v[]; } m1;
+layout(std430, binding = 5)  readonly buffer M2 { float v[]; } m2;
+layout(std430, binding = 6)  readonly buffer F0 { uint  v[]; } f0;
+layout(std430, binding = 7)  readonly buffer F1 { uint  v[]; } f1;
+layout(std430, binding = 8)  readonly buffer F2 { uint  v[]; } f2;
+layout(std430, binding = 9)  readonly buffer G0 { uint  v[]; } g0;
+layout(std430, binding = 10) readonly buffer G1 { uint  v[]; } g1;
+layout(std430, binding = 11) readonly buffer G2 { uint  v[]; } g2;
+layout(std430, binding = 12)          buffer Y0 { float v[]; } y0;
+layout(std430, binding = 13)          buffer Y1 { float v[]; } y1;
+layout(std430, binding = 14)          buffer Y2 { float v[]; } y2;
+layout(std430, binding = 15)  readonly buffer SC { float v[]; } bsc;
+
+layout(push_constant) uniform PC {
+    uint C, R, n, T, gx, compact;   // gx = ceil(C/256): the channel-block count
+    float eps;
+} pc;
+
+shared float sh_g[128];
+
+float x_at(uint j, uint idx) { if (j == 0u) return x0.v[idx]; if (j == 1u) return x1.v[idx]; return x2.v[idx]; }
+float m_at(uint j, uint idx) { if (j == 0u) return m0.v[idx]; if (j == 1u) return m1.v[idx]; return m2.v[idx]; }
+void y_at(uint j, uint idx, float v) { if (j == 0u) y0.v[idx] = v; else if (j == 1u) y1.v[idx] = v; else y2.v[idx] = v; }
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint wg = gl_WorkGroupID.x;
+    const uint cx = wg % pc.gx, rest = wg / pc.gx;
+    const uint j = rest % pc.n, t = rest / pc.n;
+    if (t >= pc.T) return;
+    const uint ob = (j * pc.T + t) * (2u * pc.R + 2u);
+    const float rx = 1.0 / sqrt(bsc.v[ob + 2u * pc.R] / float(pc.C) + pc.eps);
+    const float rm = 1.0 / sqrt(bsc.v[ob + 2u * pc.R + 1u] / float(pc.C) + pc.eps);
+    for (uint i = tid; i < pc.R; i += 256u) {
+        precise float g = rx * bsc.v[ob + 2u * i] + rm * bsc.v[ob + 2u * i + 1u];
+        sh_g[i] = g;
+    }
+    barrier();
+    const uint c = cx * 256u + tid;
+    if (c >= pc.C) return;
+    float f = 0.0, gn = 0.0;
+    for (uint r = 0u; r < pc.R; ++r) {
+        const uint elem = r * pc.C + c;
+        const float gv = sh_g[r];
+        const uint wi = pc.compact != 0u ? elem >> 1u : elem;
+        uint wf, wgn;
+        if (j == 0u) { wf = f0.v[wi]; wgn = g0.v[wi]; }
+        else if (j == 1u) { wf = f1.v[wi]; wgn = g1.v[wi]; }
+        else { wf = f2.v[wi]; wgn = g2.v[wi]; }
+        const float Fv = pc.compact != 0u ? uintBitsToFloat(((wf >> (16u * (elem & 1u))) & 0xFFFFu) << 16u) : uintBitsToFloat(wf);
+        const float Gn = pc.compact != 0u ? uintBitsToFloat(((wgn >> (16u * (elem & 1u))) & 0xFFFFu) << 16u) : uintBitsToFloat(wgn);
+        f  = fma(Fv, gv, f);
+        gn = fma(Gn, gv, gn);
+    }
+    const float t1 = tanh(f), t2 = tanh(gn);
+    precise float p1 = (1.0 - t1) * x_at(j, t * pc.C + c);
+    y_at(j, t * pc.C + c, fma(t2, m_at(j, t * pc.C + c), p1));
+}

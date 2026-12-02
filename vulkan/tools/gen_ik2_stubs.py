@@ -71,7 +71,8 @@ PORTED = {"ik2::k::to_f16", "ik2::k::decode_f16", "ik2::k::rms", "ik2::k::rms_f1
               "ik2::k::experts_down",
               "ik2::k::attn_probs_bias_f16", "ik2::k::attn_probs_f16",
               "ik2::k::swiglu_cap", "ik2::k::swiglu_cap_f32",
-              "ik2::k::softcap"}
+              "ik2::k::softcap",
+              "ik2::k::loop_gates", "ik2::k::loop_gate", "ik2::k::loop_gate_mix", "ik2::k::loop_gate_blend"}
 
 def ast_of(header):
     tu = tempfile.NamedTemporaryFile("w", suffix=".cpp", delete=False)

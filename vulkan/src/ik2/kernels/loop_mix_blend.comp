@@ -1,0 +1,74 @@
+// ik2_loop_mix_blend.comp — loop_gate_mix_kernel (:5448, arm 0) and loop_gate_blend_kernel
+// (:5458, arm 1) of src/ik2/ik2_kernels.cu: the chunk path's two leftovers around the
+// cuBLAS products (loop_gates_chunk, ik2_main.cu:1441-1457 — taken when T >= 32 tokens).
+//   mix: a block a token (grid T, 256): sx/sm = the rows' sums of squares through CUDA's
+//     bsum halving tree (:140, exact order), then tid < R: g[t*R+tid] = rx*a1 + rm*a2
+//     (rsqrtf -> 1/sqrt the recorded law; the CUDA line rx*a1[...] + rm*a2[...] is ONE
+//     add of two products — fma of the second into the first: FADD(FMUL, FMUL)? nvcc
+//     contracts a*b + c*d into FFMA(a*b, ... ) — measured: it emits mul, mul, add for two
+//     separate products summed; the .comp writes the mul/mul/add bare, precise-marked).
+//   blend: elementwise (grid n/256): y[i] = (1 - tanh(f[i])) * x[i] + tanh(gn[i]) * m[i] —
+//     CUDA's fold: the first addend bare, the second contracted (a += b*c => FADD then
+//     FFMA under -fmad; source is (1-t1)*x + t2*m: mul, then fma(t2*m, add)).
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0)  readonly buffer X  { float v[]; } bx;
+layout(std430, binding = 1)  readonly buffer M  { float v[]; } bm;
+layout(std430, binding = 2)  readonly buffer A1 { float v[]; } ba1;
+layout(std430, binding = 3)  readonly buffer A2 { float v[]; } ba2;
+layout(std430, binding = 4)           buffer G  { float v[]; } bg;    // mix out (dummy on blend)
+layout(std430, binding = 5)  readonly buffer F  { float v[]; } bf;    // blend f (dummy on mix)
+layout(std430, binding = 6)  readonly buffer GN { float v[]; } bgn;   // blend gn
+layout(std430, binding = 7)           buffer Y  { float v[]; } by;    // blend out (dummy on mix)
+
+layout(push_constant) uniform PC {
+    uint arm, C, R, n;     // mix: T = n blocks; blend: n elements
+    float eps;
+} pc;
+
+shared float sh[256];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    if (pc.arm == 0u) {
+        const uint t = gl_WorkGroupID.x;
+        const uint xb = t * pc.C;
+        float sx = 0.0, sm = 0.0;
+        for (uint c = tid; c < pc.C; c += 256u) {
+            const float xv = bx.v[xb + c], mv = bm.v[xb + c];
+            precise float p = xv * xv; sx += p;
+            precise float q = mv * mv; sm += q;
+        }
+        // bsum (ik2_kernels.cu:140): halving tree, every thread ends with sh[0]
+        sh[tid] = sx;
+        barrier();
+        for (uint o = 128u; o > 0u; o >>= 1u) {
+            if (tid < o) { precise float s = sh[tid] + sh[tid + o]; sh[tid] = s; }
+            barrier();
+        }
+        const float sxt = sh[0];
+        barrier();
+        sh[tid] = sm;
+        barrier();
+        for (uint o = 128u; o > 0u; o >>= 1u) {
+            if (tid < o) { precise float s = sh[tid] + sh[tid + o]; sh[tid] = s; }
+            barrier();
+        }
+        const float smt = sh[0];
+        if (tid < pc.R) {
+            const float rx = 1.0 / sqrt(sxt / float(pc.C) + pc.eps);
+            const float rm = 1.0 / sqrt(smt / float(pc.C) + pc.eps);
+            precise float g = rx * ba1.v[t * pc.R + tid] + rm * ba2.v[t * pc.R + tid];
+            bg.v[t * pc.R + tid] = g;
+        }
+        return;
+    }
+    const uint i = gl_WorkGroupID.x * 256u + tid;
+    if (i >= pc.n) return;
+    const float t1 = tanh(bf.v[i]), t2 = tanh(bgn.v[i]);
+    precise float p1 = (1.0 - t1) * bx.v[i];
+    precise float o2 = p1 + t2 * bm.v[i];
+    by.v[i] = o2;
+}

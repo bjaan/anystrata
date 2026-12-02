@@ -139,6 +139,53 @@ int run_case(int n, int nq, int T, int C, bool fused, bool with_w) {
     return pass ? 0 : 1;
 }
 
+// attn_res_jobs vs the CUDA test's law: the same values as one attn_res per job, to the bit
+int run_case_jobs(int jobs, int nq, int C) {
+    const int n = 9;   // the message bank: every core layer's row + h (CUDA test: n = 5; the model's pass uses n_bank = core layers + 1)
+    std::mt19937 rng(777 + jobs);
+    std::uniform_real_distribution<float> u(-1.5f, 1.5f);
+    std::vector<std::vector<float>> st(n, std::vector<float>(C));   // T = 1 rows
+    for (auto& s : st) for (auto& v : s) v = u(rng) + 1.0f;
+    std::vector<float> q((size_t) jobs * nq * C);
+    for (auto& v : q) v = u(rng) * 0.1f;
+    const float eps = 1e-6f;
+
+    vk::Arena& a = vk::Arena::instance();
+    std::vector<uint64_t> ds(n);
+    ik2::k::ResStates rs{};
+    for (int i = 0; i < n; ++i) {
+        ds[i] = a.alloc((uint64_t) C * 4);
+        vk::copy_h2d((void*)(uintptr_t) ds[i], st[i].data(), (uint64_t) C * 4, nullptr);
+        rs.st[i] = (const float*) strata_vk_compat::wrap((vk::DevicePtr) ds[i]);
+    }
+    const uint64_t dq = a.alloc((uint64_t) q.size() * 4);
+    vk::copy_h2d((void*)(uintptr_t) dq, q.data(), (uint64_t) q.size() * 4, nullptr);
+    const uint64_t djobs = a.alloc((uint64_t) jobs * nq * C * 4), done = a.alloc((uint64_t) jobs * nq * C * 4);
+    vk::fill_d((void*)(uintptr_t) djobs, 0xFE, (uint64_t) jobs * nq * C * 4, nullptr);
+    vk::fill_d((void*)(uintptr_t) done, 0xFE, (uint64_t) jobs * nq * C * 4, nullptr);
+
+    ik2::k::attn_res_jobs(rs, n, (const float*) strata_vk_compat::wrap((vk::DevicePtr) dq), nq, jobs, C, eps,
+                          (float*) strata_vk_compat::wrap((vk::DevicePtr) djobs), nullptr);
+    // one attn_res per job (T=1): the CUDA test's cross-check
+    for (int jb = 0; jb < jobs; ++jb) {
+        const uint64_t dsub = a.alloc((uint64_t) nq * C * 4);   // the job's queries at the right offset: use dq + jb*nq*C
+        (void) dsub;
+        ik2::k::attn_res(rs, n,
+                         (const float*) strata_vk_compat::wrap((vk::DevicePtr) (dq + (uint64_t) jb * nq * C * 4)),
+                         nq, 1, C, eps,
+                         (float*) strata_vk_compat::wrap((vk::DevicePtr) (done + (uint64_t) jb * nq * C * 4)), nullptr);
+    }
+    std::vector<float> ga((size_t) jobs * nq * C), gb((size_t) jobs * nq * C);
+    vk::copy_d2h(ga.data(), (void*)(uintptr_t) djobs, (uint64_t) ga.size() * 4, nullptr);
+    vk::copy_d2h(gb.data(), (void*)(uintptr_t) done, (uint64_t) gb.size() * 4, nullptr);
+    long long diff = 0;
+    for (size_t i = 0; i < ga.size(); ++i) if (std::memcmp(&ga[i], &gb[i], 4) != 0) ++diff;
+    const bool pass = diff == 0;
+    std::printf("attn_res_jobs jobs=%d nq=%d: bit-identical to per-job attn_res: %s (%lld diffs)\n",
+                jobs, nq, pass ? "PASS" : "FAIL", diff);
+    return pass ? 0 : 1;
+}
+
 }  // namespace
 
 int main() {
@@ -153,6 +200,7 @@ int main() {
     for (int n : {1, 2, 9})
         for (int nq : {1, 3})
             bad += run_case(n, nq, T, C, false, false);
+    bad += run_case_jobs(24, 2, C);   // the loop path: 24 jobs of 2 queries (the message pass)
     bad += run_case(9, 1, T, C, true, true);
     bad += run_case(9, 3, T, C, true, false);
     std::printf("ik2_attn_res_vk_parity %s\n", bad ? "FAIL" : "PASS");

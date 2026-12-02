@@ -4209,7 +4209,7 @@ int main(int argc, char** argv) {
     c.up_cap = (float) key("mlp_up_softcap", "activation.situ_linear_beta");
     c.logit_cap = (float) key("final_logit_softcapping");
     // the loop (Inkling-2-Mini): block_count counts the layer visits, the core's layers once a pass
-    if (S.get(a + "num_loops")) c.n_pass = (int) key("num_loops");
+    if (S.get(a + "num_loops") && !(getenv("IK2_NO_LOOP") && atoi(getenv("IK2_NO_LOOP")))) c.n_pass = (int) key("num_loops");   // (debug arm for the Vulkan bring-up)
     if (c.n_pass > 1) {
         c.core0 = (int) key("loop.core_start"), c.core1 = (int) key("loop.core_end"), c.rank = (int) key("loop.gate_rank");
         if (c.core0 <= 0 || c.core1 <= c.core0 || c.core0 % c.block || (c.core1 - c.core0) % c.block || c.rank <= 0)

@@ -1,0 +1,93 @@
+// ik2_loop_dots.comp — loop_gate_dots_kernel of src/ik2/ik2_kernels.cu:1839-1863 (arm 1 of
+// the loop_gates pair; ik2_loop_apply.comp is the other). A block a (rank r, gate j, token
+// t), 128 threads: ax = dot(D_x, x row), am = dot(D_m, m row), sx/sm the rows' sums of
+// squares. The CUDA folds transcribed: ax += w*xv under -fmad is fma(w, xv, ax); sx/sm are
+// bare mul-then-add (nvcc does NOT contract a sum of squares into fma here — CUDA's own
+// line sx += xv*xv keeps the multiply separate; measured law from the rms port: a0/a1
+// accumulation chains contract, single-product squares in an add chain also contract...
+// CAREFUL: nvcc contracts a*b + c into fma(a,b,c) by DEFAULT. sx += xv*xv IS fma(xv,xv,sx).
+// So ALL four accumulators are fma chains — the .comp writes exactly that).
+// wsum32 per warp (force_subgroup32), then lane 0 stores sh[warp][0..3], tid 0 merges the
+// four warp rows IN ORDER (sh[0][k] + sh[1][k] + sh[2][k] + sh[3][k], left fold).
+// sc layout: [(j*T + t) * (2R + 2)]: 2r/2r+1 the two dots, and for r==0 the two sums at
+// 2R/2R+1. Compact (f16 gate weights: gate_weight<Compact> = __float_as_half upper 16 bits
+// widened back: float(bits<<16) — exact): the launcher passes the flag; both spellings
+// read the same u32 word stream (f32 = whole word, compact = one u16 half widened).
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0)  readonly buffer X0 { float v[]; } x0;
+layout(std430, binding = 1)  readonly buffer X1 { float v[]; } x1;
+layout(std430, binding = 2)  readonly buffer X2 { float v[]; } x2;
+layout(std430, binding = 3)  readonly buffer M0 { float v[]; } m0;
+layout(std430, binding = 4)  readonly buffer M1 { float v[]; } m1;
+layout(std430, binding = 5)  readonly buffer M2 { float v[]; } m2;
+layout(std430, binding = 6)  readonly buffer D0 { uint  v[]; } d0;
+layout(std430, binding = 7)  readonly buffer D1 { uint  v[]; } d1;
+layout(std430, binding = 8)  readonly buffer D2 { uint  v[]; } d2;
+layout(std430, binding = 9)           buffer SC  { float v[]; } bsc;
+
+layout(push_constant) uniform PC {
+    uint T, C, R, n, compact;
+} pc;
+
+shared float sh[16];   // [4 warps][4]
+
+float wsum32(float v) {
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+float x_at(uint j, uint idx) { if (j == 0u) return x0.v[idx]; if (j == 1u) return x1.v[idx]; return x2.v[idx]; }
+float m_at(uint j, uint idx) { if (j == 0u) return m0.v[idx]; if (j == 1u) return m1.v[idx]; return m2.v[idx]; }
+
+// gate_weight<Compact> (ik2_kernels.cu:1831): compact reads ONE u16 and widens it back to
+// the exact f32 (bits << 16); non-compact reads the whole u32 word.
+uint dword(uint j, uint widx) {
+    if (j == 0u) return d0.v[widx];
+    if (j == 1u) return d1.v[widx];
+    return d2.v[widx];
+}
+float dwt(uint j, uint elem) {
+    if (pc.compact != 0u) {
+        const uint w = dword(j, elem >> 1u);
+        return uintBitsToFloat(((w >> (16u * (elem & 1u))) & 0xFFFFu) << 16u);
+    }
+    return uintBitsToFloat(dword(j, elem));
+}
+
+void main() {
+    const uint wg = gl_WorkGroupID.x;
+    const uint r = wg % pc.R, j = (wg / pc.R) % pc.n, t = wg / (pc.R * pc.n);
+    if (t >= pc.T) return;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint xb = t * pc.C, row = r * 2u * pc.C;
+    float ax = 0.0, am = 0.0, sx = 0.0, sm = 0.0;
+    for (uint c = tid; c < pc.C; c += 128u) {
+        const float xv = x_at(j, xb + c), mv = m_at(j, xb + c);
+        ax = fma(dwt(j, row + c), xv, ax);
+        am = fma(dwt(j, row + pc.C + c), mv, am);
+        sx = fma(xv, xv, sx);
+        sm = fma(mv, mv, sm);
+    }
+    ax = wsum32(ax); am = wsum32(am); sx = wsum32(sx); sm = wsum32(sm);
+    const uint warp = tid >> 5u, lane = tid & 31u;
+    barrier();
+    if (lane == 0u) { sh[warp * 4u] = ax; sh[warp * 4u + 1u] = am; sh[warp * 4u + 2u] = sx; sh[warp * 4u + 3u] = sm; }
+    barrier();
+    if (tid == 0u) {
+        const uint ob = (j * pc.T + t) * (2u * pc.R + 2u);
+        bsc.v[ob + 2u * r]       = sh[0] + sh[4] + sh[8] + sh[12];
+        bsc.v[ob + 2u * r + 1u]  = sh[1] + sh[5] + sh[9] + sh[13];
+        if (r == 0u) {
+            bsc.v[ob + 2u * pc.R]      = sh[2] + sh[6] + sh[10] + sh[14];
+            bsc.v[ob + 2u * pc.R + 1u] = sh[3] + sh[7] + sh[11] + sh[15];
+        }
+    }
+}

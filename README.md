@@ -215,11 +215,16 @@ hybrid local/global attention, natively multimodal via a vision projector). Two 
 **Linux x86-64 + NVIDIA (Ampere or newer)** — Project Maya's CUDA engine, `make inkling CUDA_ARCHS=86`
 (the 24 GB 3090/3090 Ti fit; upstream validated on an A6000 at 344K context). Point both processes at the
 same Unsloth GGUF — [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF),
-UD-Q4_K_XL is the file upstream's parity and speed tables were measured on:
+UD-Q4_K_XL is the file upstream's parity and speed tables were measured on — take the **`Old_Support/`
+copy** (or any pre-2026-11-23 root file, sha256 `e62d463c…f4de15`): the 2026-11-23 root re-cut for mainline
+llama.cpp renamed the loop metadata (`loop.count/start/end`, `block_count` = weight layers), and this
+engine's reader (Maya's, kept verbatim) reads the old keys — on the new file it silently runs 24 visits
+instead of 48, the looped core never looping (teacher-forced PPL 299 where the old layout gives the
+oracle's 6.43):
 
 ```bash
 make inkling CUDA_ARCHS=86
-MODEL=/models/Inkling-2-Mini-UD-Q4_K_XL.gguf
+MODEL=/models/Inkling-2-Mini-UD-Q4_K_XL-old.gguf   # the Old_Support copy: the layout the engine reads
 IK2_KV=fp8 IK2_GATE_BF16=1 IK2_GATE_TILE=64 IK2_Q8_UNROLL=1 IK2_BATCH_PREFILL=1 \
   build/bin/anystrata --engine anystrata-gguf-ik2 -m "$MODEL" --alias inkling-2-mini --port 8080 \
   -- --model "$MODEL" --max-context 32768

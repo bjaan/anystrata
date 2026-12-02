@@ -139,6 +139,7 @@ function(strata_vk_kernel name)
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spv.py ${spv} ${inc} ${name}
     DEPENDS ${spv}
     COMMENT "embed ${name}.spv")
+  add_custom_target(${name}.spv_h DEPENDS ${inc})   # for launchers that include several spv.h
   add_library(strata_vk_kernel_${name} STATIC ${_launcher} ${inc})
   target_include_directories(strata_vk_kernel_${name} PUBLIC ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_BINARY_DIR}/spv)
   target_link_libraries(strata_vk_kernel_${name} PUBLIC strata_vk_runtime)
@@ -1097,9 +1098,19 @@ strata_vk_kernel(ik2_swiglu_cap SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/ik2/kern
                  LAUNCHER src/ik2/kernels/swiglu_cap_vk.cpp)
 strata_vk_kernel(ik2_softcap SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/ik2/kernels COMP softcap.comp
                  LAUNCHER src/ik2/kernels/softcap_vk.cpp)
+strata_vk_kernel(ik2_loop_dots SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/ik2/kernels COMP loop_dots.comp
+                 LAUNCHER src/ik2/kernels/loop_gates_vk.cpp)
+strata_vk_kernel(ik2_loop_apply SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/ik2/kernels COMP loop_apply.comp
+                 LAUNCHER src/ik2/kernels/loop_gates_vk.cpp)
+strata_vk_kernel(ik2_loop_mix_blend SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/ik2/kernels COMP loop_mix_blend.comp
+                 LAUNCHER src/ik2/kernels/loop_gates_vk.cpp)
+# the one launcher TU includes all three spv headers: every lib must see all three generated
+add_dependencies(strata_vk_kernel_ik2_loop_dots ik2_loop_apply.spv_h ik2_loop_mix_blend.spv_h)
+add_dependencies(strata_vk_kernel_ik2_loop_apply ik2_loop_dots.spv_h ik2_loop_mix_blend.spv_h)
+add_dependencies(strata_vk_kernel_ik2_loop_mix_blend ik2_loop_dots.spv_h ik2_loop_apply.spv_h)
 strata_vk_kernel(ik2_rms_f16 SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/ik2/kernels COMP rms.comp
                  LAUNCHER src/ik2/kernels/rms_f16_vk.cpp)
-foreach(_k ik2_to_f16 ik2_decode_f16 ik2_rms ik2_rms_f16 ik2_conv4 ik2_prep_qkv_r_f16 ik2_attn_multi_f16 ik2_gate_mul ik2_attn_res ik2_route ik2_experts_gate_up_swiglu_g ik2_experts_down_g ik2_moe_combine ik2_argmax ik2_experts_gate_up_swiglu ik2_experts_down ik2_attn_probs ik2_row_moves ik2_swiglu_cap ik2_softcap)
+foreach(_k ik2_to_f16 ik2_decode_f16 ik2_rms ik2_rms_f16 ik2_conv4 ik2_prep_qkv_r_f16 ik2_attn_multi_f16 ik2_gate_mul ik2_attn_res ik2_route ik2_experts_gate_up_swiglu_g ik2_experts_down_g ik2_moe_combine ik2_argmax ik2_experts_gate_up_swiglu ik2_experts_down ik2_attn_probs ik2_row_moves ik2_swiglu_cap ik2_softcap ik2_loop_dots ik2_loop_apply ik2_loop_mix_blend)
   target_include_directories(strata_vk_kernel_${_k} PUBLIC ${STRATA_ROOT}/src/ik2
     ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/vulkan_compat)   # ik2_kernels.cuh includes <cuda_runtime.h>
 endforeach()
@@ -1177,6 +1188,11 @@ target_link_libraries(ik2_experts_g_vk_parity PRIVATE strata_vk_kernel_ik2_exper
   strata_vk_ik2_stubs)   # host_decode.o: the block tables (the decode parity precedent)
 add_test(NAME ik2_experts_g_vk_parity COMMAND ik2_experts_g_vk_parity)
 
+add_executable(ik2_loop_gates_vk_parity src/tests/ik2_loop_gates_vk_parity.cpp)
+target_include_directories(ik2_loop_gates_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(ik2_loop_gates_vk_parity PRIVATE strata_vk_kernel_ik2_loop_dots strata_vk_kernel_ik2_loop_apply strata_vk_kernel_ik2_loop_mix_blend strata_vk_runtime strata_vk_compat)
+add_test(NAME ik2_loop_gates_vk_parity COMMAND ik2_loop_gates_vk_parity)
+
 add_executable(ik2_softcap_vk_parity src/tests/ik2_softcap_vk_parity.cpp)
 target_include_directories(ik2_softcap_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(ik2_softcap_vk_parity PRIVATE strata_vk_kernel_ik2_softcap strata_vk_runtime strata_vk_compat)
@@ -1205,7 +1221,7 @@ if(OpenMP_CXX_FOUND)
 endif()
 target_link_libraries(anystrata-gguf-ik2-vk PRIVATE
   strata_vk_blas                              # the cublas seam: ik2's GemmEx/Sgemm/Sgemv sites
-  strata_vk_kernel_ik2_rms strata_vk_kernel_ik2_rms_f16 strata_vk_kernel_ik2_unpack_segments strata_vk_kernel_ik2_conv4 strata_vk_kernel_ik2_prep_qkv_r_f16 strata_vk_kernel_ik2_attn_multi_f16 strata_vk_kernel_ik2_gate_mul strata_vk_kernel_ik2_attn_res strata_vk_kernel_ik2_route strata_vk_kernel_ik2_experts_gate_up_swiglu_g strata_vk_kernel_ik2_experts_down_g strata_vk_kernel_ik2_moe_combine strata_vk_kernel_ik2_argmax strata_vk_kernel_ik2_experts_gate_up_swiglu strata_vk_kernel_ik2_experts_down strata_vk_kernel_ik2_attn_probs strata_vk_kernel_ik2_row_moves strata_vk_kernel_ik2_swiglu_cap strata_vk_kernel_ik2_softcap strata_vk_kernel_ik2_decode_f16 strata_vk_kernel_ik2_to_f16   # ported kernels: before the stubs, the launcher wins
+  strata_vk_kernel_ik2_rms strata_vk_kernel_ik2_rms_f16 strata_vk_kernel_ik2_unpack_segments strata_vk_kernel_ik2_conv4 strata_vk_kernel_ik2_prep_qkv_r_f16 strata_vk_kernel_ik2_attn_multi_f16 strata_vk_kernel_ik2_gate_mul strata_vk_kernel_ik2_attn_res strata_vk_kernel_ik2_route strata_vk_kernel_ik2_experts_gate_up_swiglu_g strata_vk_kernel_ik2_loop_dots strata_vk_kernel_ik2_loop_apply strata_vk_kernel_ik2_loop_mix_blend strata_vk_kernel_ik2_experts_down_g strata_vk_kernel_ik2_moe_combine strata_vk_kernel_ik2_argmax strata_vk_kernel_ik2_experts_gate_up_swiglu strata_vk_kernel_ik2_experts_down strata_vk_kernel_ik2_attn_probs strata_vk_kernel_ik2_row_moves strata_vk_kernel_ik2_swiglu_cap strata_vk_kernel_ik2_softcap strata_vk_kernel_ik2_decode_f16 strata_vk_kernel_ik2_to_f16   # ported kernels: before the stubs, the launcher wins
   strata_vk_ik2_stubs                         # the ik2 contract roster (traps by name)
   ${VK_POLY_ENGINE_LIBS}                      # the runtime + core libs the engine reuses
   strata_vk_compat strata_vk_stubs            # global stubs last: the link tail
