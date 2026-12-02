@@ -32,6 +32,20 @@ the uint2 word-pair stride bug it caught is recorded in that commit).
   lines quoted in git history of this file's commits) but NOT yet written as
   .comp files. Batch 1 needs NO parity-test rebuild of existing kernels; each
   new .comp + launcher + ctest entry, flip gen_ik2_stubs.py PORTED, regenerate.
+- OPTION C IS DEAD (measured 2026-11-28): the IQ3_XXS-old file (11.66 GB, sha256
+  bd7ef0865a...690d6 verified vs the HF tree) has 48 expert tensors = 20 NVFP4 +
+  13 IQ3_XXS (both decodable) + 15 of ggml types 16/17/20/22 (IQ1/IQ2/IQ3_S
+  family) — OUTSIDE ik2's six-format decode set {8,13,14,18,23,40}: the CUDA
+  engine refuses those types on any backend (the same refusal that killed
+  IQ2_XXS: "type IQ1_S not decoded here"). Surveyed heads: Q3_K_XL and
+  IQ4_XS mix the same undecodable types. ONLY the Q4_K_XL file (17.6 GB,
+  experts 8/40 only) loads on this engine, so on a 15 GB UMA box the
+  expert-streaming tier is UNAVOIDABLE — the full-residency discriminator
+  (probe c via quant choice) is off the table; the pinned-vs-mmap PPL
+  comparison (probe c via tier, /tmp/ppl-pin.log, was mid-load at session
+  end) and the bank instrumentation (probe a) remain the path.
+  README quant guidance to fix accordingly: "IQ3_XXS is the full-residency
+  candidate" is WRONG for ik2 — only Q4_K_XL-family quants load.
 - Files on disk (models/Inkling-2-Mini-GGUF/): Q4_K_XL-old.gguf sha256
   e62d463c...f4de15 (= upstream's validated file, loop keys present),
   Q4_K_XL.gguf (new layout, loop-blind), IQ3_XXS-old.gguf 11.66 GB (DOWNLOADED,
