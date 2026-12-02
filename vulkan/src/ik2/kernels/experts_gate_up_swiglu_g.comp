@@ -1,31 +1,36 @@
 // ik2_experts_gate_up_swiglu_g.comp — experts_gate_up_swiglu_g_kernel of
 // src/ik2/ik2_kernels.cu:3448-3469 + experts_gate_up_swiglu_g_run (:3381-3410) +
-// row_dot_multi's SCALAR arm (:3105: acc[t] += decode_value(type, w, i) * x[i], i = lane
-// += 32, then the wsum32 tail) — the CUDA build's own fallback path, which covers every
-// weight format the model uses (NVFP4 40 / Q8_0 8 / F32 0) through the decode_value
-// transcription this tree already proved bit-exact (ik2_decode_f16_vk_parity: 573,440
-// values, zero diffs). The fast per-format register arms (:3007/:3022, different fold
-// ORDER) are the measured perf pass after first token — the mmvq slots-fusion history;
-// the h outputs score at the CUDA test's own f16 band (2e-3/1e-4), which absorbs the
-// accumulation-order difference by three orders.
+// row_dot_multi (:3002). CUDA's per-format REGISTER lanes, transcribed (the scalar decode_value
+// arm was correct at the f16 band but a different accumulation ORDER than CUDA's; this router is
+// full of near-ties, so last-bit order flips expert picks — the register lanes are what the
+// answer-pinning gate against the CUDA engine needs):
+//   NVFP4 (:3007): sub-blocks sb = lane, += 32; d = ue4m3(scale byte); 16 nibbles -> wv in the
+//     serialized pair order (decode_nvfp4_wv :2982: bytes 0-3 low nibbles, bytes 4-7 low, then
+//     the same high nibbles; kv = E2M1 {0,1,2,3,4,6,8,12} signed); acc = fma(d, dot16, acc);
+//   Q8_0 (:3022): two 34-byte blocks per lane when bi even (the 4-aligned 17-word read — CUDA's
+//     cast; the odd last block per-byte at :3095), the i8 unpacks verbatim, a0 = dot16(half0)
+//     then += dot16(half1), acc = fma(d0, a0);
+//   F32 (type 0) and any other: the decode_value scalar arm (:3105) — the generic fallback.
+// The dot16 fold is the explicit fma chain nvcc emits for wv[0]*x0 + ... + wv[15]*x15 under
+// -fmad (GLSL without contraction would round differently — the measured driver law).
 //
 // One GROUP per launch (the launcher resolves the CUDA device-pointer blob table host-side
-// through the staged d2h lane — positional bindings, no u64 deref in GLSL; poly's expert-
-// slots precedent). Workgroup 128 = 4 warps (kGroupWarps); warp w takes the F rows
-// r = (blockIdx.x*4 + w)*2 + j, j < kGroupSwigluRows = 2; lane 0 folds the fused SwiGLU-cap
-//   h[orow*F + r] = f2h(gcap*tanhf(g/gcap) * (1/(1+expf(-g))) * ucap*tanhf(u/ucap))
-// with g = og*sg[orow], u = ou*su[orow] (precise marks: CUDA's left fold, no RADV
-// contraction across the product chain). wsum32 = the exact xor butterfly; force_subgroup32.
+// through the staged d2h lane — positional bindings, no u64 deref in GLSL; the grouped
+// single-launch is the perf pass after this). Workgroup 128 = 4 warps (kGroupWarps); warp w
+// takes the F rows r = (bx*4 + w)*2 + j, j < kGroupSwigluRows = 2; lane 0 folds the fused
+// SwiGLU-cap (CUDA :3406's left fold, precise-marked). wsum32 = the exact xor butterfly;
+// force_subgroup32. The x rows are f32 (gate/up entry), 16-byte aligned (the launcher's arena
+// + C % 4 == 0: the model's C=2304).
 #version 450
 #extension GL_KHR_shader_subgroup_shuffle : require
 
 layout(local_size_x = 128) in;
 
-layout(std430, binding = 0) readonly buffer BLOB { uint v[]; } ik2_blocks_v;   // decode_value's blocks buffer (one group's expert)
+layout(std430, binding = 0) readonly buffer BLOB { uint v[]; } ik2_blocks_v;   // this group's expert: gate rows [0, eb0), up at +eb0
 layout(std430, binding = 1) readonly buffer X    { float v[]; } bx;            // token rows [S][C] f32
 layout(std430, binding = 2) readonly buffer TOK  { int v[]; } bt;              // tok[kGroupMax]: the x row per slot
 layout(std430, binding = 3) readonly buffer OROW { int v[]; } bo_;             // orow[kGroupMax]: the h row per slot
-layout(std430, binding = 4) readonly buffer SG   { float v[]; } bsg;           // gate scales per row (dummy when 0)
+layout(std430, binding = 4) readonly buffer SG   { float v[]; } bsg;           // gate scales per row (dummy when has_sg = 0)
 layout(std430, binding = 5) readonly buffer SU   { float v[]; } bsu;           // up scales per row
 layout(std430, binding = 6)          buffer H16  { uint v[]; } bh;             // f16 hidden rows [rows][F]
 
@@ -51,18 +56,126 @@ float wsum32(float v) {
     return v;
 }
 
-// row_dot_multi scalar arm for one (row-base, type, token) triple
-float row_dot(uint type, uint wbase, uint t) {
-    ik2_blk_base = wbase;          // decode_value reads at the row's byte base
+uint word_at(uint byte_i) { return ik2_blocks_v.v[byte_i >> 2u]; }   // byte_i 4-aligned
+float x_f32(uint t, uint i) { const uint r = uint(bt.v[t]) * pc.C; return bx.v[r + i]; }
+float i8(uint b) { return float(int(b) - int(b > 127u ? 256u : 0u)); }
+
+// dot16_vec<float>'s aligned fold (:2950): the 16-term chain as nvcc emits it under -fmad
+// (first a bare mul, then fma after). Row t, element base i0 (i0 % 16 within the row).
+float dot16(uint t, uint i0,
+            float w0, float w1, float w2, float w3, float w4, float w5, float w6, float w7,
+            float w8, float w9, float w10, float w11, float w12, float w13, float w14, float w15) {
+    float p = w0 * x_f32(t, i0);
+    p = fma(w1,  x_f32(t, i0 + 1u),  p);
+    p = fma(w2,  x_f32(t, i0 + 2u),  p);
+    p = fma(w3,  x_f32(t, i0 + 3u),  p);
+    p = fma(w4,  x_f32(t, i0 + 4u),  p);
+    p = fma(w5,  x_f32(t, i0 + 5u),  p);
+    p = fma(w6,  x_f32(t, i0 + 6u),  p);
+    p = fma(w7,  x_f32(t, i0 + 7u),  p);
+    p = fma(w8,  x_f32(t, i0 + 8u),  p);
+    p = fma(w9,  x_f32(t, i0 + 9u),  p);
+    p = fma(w10, x_f32(t, i0 + 10u), p);
+    p = fma(w11, x_f32(t, i0 + 11u), p);
+    p = fma(w12, x_f32(t, i0 + 12u), p);
+    p = fma(w13, x_f32(t, i0 + 13u), p);
+    p = fma(w14, x_f32(t, i0 + 14u), p);
+    p = fma(w15, x_f32(t, i0 + 15u), p);
+    return p;
+}
+
+// row_dot_multi's NVFP4 lane (:3007), this lane's sub-blocks, one token t
+void nvfp4_lane(uint wbase, uint t, inout float acc) {
+    ik2_blk_base = 0u;   // byte_at reads absolute (the scalar arm moves the base; reset per entry)
+    const uint nsub = pc.C / 16u;
+    const uint lane = gl_LocalInvocationID.x & 31u;
+    const int kv[16] = int[16](0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    for (uint sb = lane; sb < nsub; sb += 32u) {
+        const uint b = wbase + (sb >> 2u) * 36u;          // block start (bytes)
+        const uint sub = sb & 3u;
+        const float d = ue4m3(byte_at(b + sub));
+        const uint q0 = word_at(b + 4u + sub * 8u);       // bytes 0-3 of the 8-byte run
+        const uint q1 = word_at(b + 8u + sub * 8u);       // bytes 4-7
+        // decode_nvfp4_wv order: wv[0..3] low nibbles of bytes 0..3, wv[4..7] of bytes 4..7,
+        // wv[8..11] high nibbles of bytes 0..3, wv[12..15] of bytes 4..7
+        const float wa = float(kv[int(q0 & 0xFu)]),        wb = float(kv[int(q0 >> 8u & 0xFu)]);
+        const float wc = float(kv[int(q0 >> 16u & 0xFu)]), wd = float(kv[int(q0 >> 24u)]);
+        const float we = float(kv[int(q1 & 0xFu)]),        wf = float(kv[int(q1 >> 8u & 0xFu)]);
+        const float wg = float(kv[int(q1 >> 16u & 0xFu)]), wh = float(kv[int(q1 >> 24u)]);
+        const float wi = float(kv[int(q0 >> 4u & 0xFu)]),        wj = float(kv[int(q0 >> 12u & 0xFu)]);
+        const float wk = float(kv[int(q0 >> 20u & 0xFu)]),       wl = float(kv[int(q0 >> 28u)]);
+        const float wm = float(kv[int(q1 >> 4u & 0xFu)]),        wn = float(kv[int(q1 >> 12u & 0xFu)]);
+        const float wo = float(kv[int(q1 >> 20u & 0xFu)]),       wp = float(kv[int(q1 >> 28u)]);
+        const float dv = dot16(t, sb * 16u, wa, wb, wc, wd, we, wf, wg, wh, wi, wj, wk, wl, wm, wn, wo, wp);
+        acc = fma(d, dv, acc);
+    }
+}
+
+// row_dot_multi's Q8_0 lane (:3022): two 34-byte blocks per lane when bi even (the 4-aligned
+// 17-word read — CUDA's cast), the odd last block per-byte (:3095).
+void q8_lane(uint wbase, uint t, inout float acc) {
+    ik2_blk_base = 0u;   // byte_at reads absolute (the scalar arm moves the base; reset per entry)
+    const uint nb = pc.C / 32u;
+    const uint lane = gl_LocalInvocationID.x & 31u;
+    for (uint bi = 2u * lane; bi + 1u < nb; bi += 64u) {
+        const uint b0 = wbase + bi * 34u;                 // 4-aligned (bi even)
+        const uint u0 = word_at(b0), u1 = word_at(b0 + 4u), u2 = word_at(b0 + 8u), u3 = word_at(b0 + 12u), u4 = word_at(b0 + 16u);
+        const uint u5 = word_at(b0 + 20u), u6 = word_at(b0 + 24u), u7 = word_at(b0 + 28u), u8 = word_at(b0 + 32u);
+        const float d0 = ik2_half_bits_to_f(u0 & 0xFFFFu);
+        float a0 = dot16(t, bi * 32u,
+            i8((u0 >> 16) & 0xFFu), i8(u0 >> 24), i8(u1 & 0xFFu), i8((u1 >> 8) & 0xFFu),
+            i8((u1 >> 16) & 0xFFu), i8(u1 >> 24), i8(u2 & 0xFFu), i8((u2 >> 8) & 0xFFu),
+            i8((u2 >> 16) & 0xFFu), i8(u2 >> 24), i8(u3 & 0xFFu), i8((u3 >> 8) & 0xFFu),
+            i8((u3 >> 16) & 0xFFu), i8(u3 >> 24), i8(u4 & 0xFFu), i8((u4 >> 8) & 0xFFu));
+        precise float s0 = a0 + dot16(t, bi * 32u + 16u,
+            i8((u4 >> 16) & 0xFFu), i8(u4 >> 24), i8(u5 & 0xFFu), i8((u5 >> 8) & 0xFFu),
+            i8((u5 >> 16) & 0xFFu), i8(u5 >> 24), i8(u6 & 0xFFu), i8((u6 >> 8) & 0xFFu),
+            i8((u6 >> 16) & 0xFFu), i8(u6 >> 24), i8(u7 & 0xFFu), i8((u7 >> 8) & 0xFFu),
+            i8((u7 >> 16) & 0xFFu), i8(u7 >> 24), i8(u8 & 0xFFu), i8((u8 >> 8) & 0xFFu));
+        a0 = s0;
+        acc = fma(d0, a0, acc);
+        const float d1 = ik2_half_bits_to_f(u8 >> 16);
+        const uint v0 = word_at(b0 + 36u), v1 = word_at(b0 + 40u), v2 = word_at(b0 + 44u), v3 = word_at(b0 + 48u);
+        const uint v4 = word_at(b0 + 52u), v5 = word_at(b0 + 56u), v6 = word_at(b0 + 60u), v7 = word_at(b0 + 64u);
+        float a1 = dot16(t, bi * 32u + 32u,
+            i8(v0 & 0xFFu), i8((v0 >> 8) & 0xFFu), i8((v0 >> 16) & 0xFFu), i8(v0 >> 24),
+            i8(v1 & 0xFFu), i8((v1 >> 8) & 0xFFu), i8((v1 >> 16) & 0xFFu), i8(v1 >> 24),
+            i8(v2 & 0xFFu), i8((v2 >> 8) & 0xFFu), i8((v2 >> 16) & 0xFFu), i8(v2 >> 24),
+            i8(v3 & 0xFFu), i8((v3 >> 8) & 0xFFu), i8((v3 >> 16) & 0xFFu), i8(v3 >> 24));
+        precise float s1 = a1 + dot16(t, bi * 32u + 48u,
+            i8(v4 & 0xFFu), i8((v4 >> 8) & 0xFFu), i8((v4 >> 16) & 0xFFu), i8(v4 >> 24),
+            i8(v5 & 0xFFu), i8((v5 >> 8) & 0xFFu), i8((v5 >> 16) & 0xFFu), i8(v5 >> 24),
+            i8(v6 & 0xFFu), i8((v6 >> 8) & 0xFFu), i8((v6 >> 16) & 0xFFu), i8(v6 >> 24),
+            i8(v7 & 0xFFu), i8((v7 >> 8) & 0xFFu), i8((v7 >> 16) & 0xFFu), i8(v7 >> 24));
+        a1 = s1;
+        acc = fma(d1, a1, acc);
+    }
+    if ((nb & 1u) != 0u) {
+        const uint bi = nb - 1u;
+        const uint b0 = wbase + bi * 34u;
+        const float d = ik2_half_bits_to_f(byte_at(b0) | (byte_at(b0 + 1u) << 8u));
+        const float wv = d * i8(byte_at(b0 + 2u + lane));
+        acc += wv * x_f32(t, bi * 32u + lane);
+    }
+}
+
+// the F32/scalar fallback (row_dot_multi's else arm :3105): decode_value per element
+float row_dot_scalar(uint type, uint wbase, uint t) {
+    ik2_blk_base = wbase;
     float acc = 0.0;
     const uint lane = gl_LocalInvocationID.x & 31u;
-    const uint xr = uint(bt.v[t]) * pc.C;
     for (uint i = lane; i < pc.C; i += 32u) {
-        const float wv = decode_value(type, wbase + i);
-        precise float p = bx.v[xr + i] * wv;
+        const float wv = decode_value(type, i);
+        precise float p = x_f32(t, i) * wv;
         acc += p;
     }
     return wsum32(acc);
+}
+
+float row_dot(uint type, uint wbase, uint t) {
+    if (type == 40u) { float a = 0.0; nvfp4_lane(wbase, t, a); return wsum32(a); }
+    if (type == 8u)  { float a = 0.0; q8_lane(wbase, t, a);    return wsum32(a); }
+    return row_dot_scalar(type, wbase, t);
 }
 
 void main() {
@@ -73,8 +186,8 @@ void main() {
         if (r >= pc.F) break;
         const uint wg_base = r * pc.rb_gate;
         const uint wu_base = pc.eb0 + r * pc.rb_up;
-        // row_dot is a WHOLE-WARP fold (wsum32 needs every lane active — CUDA's
-        // row_dot_multi too); only the SwiGLU-cap write is lane 0's.
+        // row_dot is a WHOLE-WARP fold (wsum32 needs every lane active — CUDA's row_dot_multi
+        // too); only the SwiGLU-cap write is lane 0's.
         float og[8], ou[8];
         for (uint t = 0u; t < pc.ng; ++t) {
             og[t] = row_dot(pc.ty_gate, wg_base, t);
@@ -85,14 +198,14 @@ void main() {
                 const uint srow = uint(bo_.v[t]);
                 const float g = og[t] * (pc.has_sg != 0u ? bsg.v[srow] : 1.0);
                 const float u = ou[t] * (pc.has_su != 0u ? bsu.v[srow] : 1.0);
-                // CUDA :3406 left fold: gcap*tanhf(g/gcap) * sigmoid(g) * ucap*tanhf(u/ucap)
+                // CUDA :3406 left fold: gcap*tanhf(g/gcap) * (1/(1+expf(-g))) * ucap*tanhf(u/ucap)
                 precise float tg = tanh(g / pc.gcap);
                 precise float sg_ = pc.gcap * tg;
                 precise float e = 1.0 + exp(-g);
                 precise float sgm = sg_ * (1.0 / e);
                 precise float tu = tanh(u / pc.ucap);
-                precise float sum_ = pc.ucap * tu;
-                precise float hu = sgm * sum_;
+                precise float su_ = pc.ucap * tu;
+                precise float hu = sgm * su_;
                 const uint hw = (srow * pc.F + r) >> 1u;      // f16 pair word
                 const uint bits = ik2_f16_rn_bits(hu);
                 if (((srow * pc.F + r) & 1u) == 0u) bh.v[hw] = (bh.v[hw] & 0xFFFF0000u) | bits;
