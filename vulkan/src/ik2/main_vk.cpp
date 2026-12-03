@@ -1410,7 +1410,11 @@ void matmul_rows(const Mat& m, int r0, int n, const float* x32, const uint16_t* 
 // of the prefill.  Here the products go through cuBLAS and the kernels are what is left around them.
 constexpr int kLoopGemmMin = 32;   // tokens from which the products are cuBLAS's
 void loop_gates_chunk(Work& W, const k::LoopGate* gt, int n, int T, int C, int R, float eps) {
-    if (T < kLoopGemmMin) {
+    // IK2_LOOP_FUSED=1 (bring-up arm): the fused loop_gates kernel for every T — the
+    // discriminator between the chunk path's cublasSgemm seam and the kernel itself
+    // (RESUME-7.4 PPL probe 2026-12-03: bank/messages/tier all proven clean; the chunk
+    // GEMMs are the only loop-path products with no per-kernel parity test).
+    if (T < kLoopGemmMin || (getenv("IK2_LOOP_FUSED") && atoi(getenv("IK2_LOOP_FUSED")))) {
         k::loop_gates(gt, n, T, C, R, eps, W.lp_g, g_s);
         return;
     }
