@@ -137,6 +137,13 @@ uint64_t arena_add(uint64_t bytes) {   // returns the base the region was PLACED
     // from the region's own numbers can then never straddle. Regions LARGER than max_alloc
     // still chain (piece_of throws for their internal sub-spans, unchanged) and the probe's
     // oversized-straddle case keeps that rejection. Wasted address space <= one piece per chain.
+    // cudaMalloc's guarantee the kernels lean on (the vec4 arms' (off & 15) == 0 checks —
+    // conv4/rms/mix_rms...): a region base is 16-byte aligned. The cursor packs exact byte
+    // sizes, so an odd-sized region (Tm=1 work rows: 390 floats) would leave the NEXT one
+    // off-16 and trip a named contract for a layout reason, not a code reason (measured
+    // 2026-12-03: --chunk 1 halted conv4's vec-free check on exactly this). Aligned BEFORE
+    // the piece-room test: the bump can consume the piece's last bytes.
+    g_cursor = (g_cursor + 15ull) & ~15ull;
     if (bytes && bytes <= max_alloc && !g_pieces.empty()) {
         const Piece& last = g_pieces.back();
         const uint64_t room = last.base + last.size - g_cursor;
