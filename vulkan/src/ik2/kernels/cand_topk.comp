@@ -1,0 +1,85 @@
+// ik2_cand_topk.comp — the three kernels behind ik2::k::cand_topk (src/ik2/ik2_kernels.cu
+// :1895-1937, launcher :5437-5446): the sampler's largest-logits finder — a per-block
+// histogram of 1024 bins over [lo,hi], the bin from which the bins hold K values, and the
+// values of that bin and above gathered into the candidate buffer (out[0] = the count,
+// out[1] = the threshold bin, out[2..2+cap) the ids, out[2+cap..2+2cap) the values' bits).
+//   shape 0: cand_hist_kernel — one workgroup a part (per = kCandPer = 8192 values): the
+//     shared-bin atomicAdd counts, then the part's row. CUDA runs 256 threads x 32
+//     iterations; counts are order-free (atomic +1), so 1024 threads x 8 iterations is the
+//     SAME histogram — the fold that matters (the bins) is exact integer logic.
+//   shape 1: cand_threshold_kernel — one workgroup of 1024 threads, a thread a bin: the
+//     column sum over the parts, the warp butterfly (CUDA's __shfl_xor 16..1, force_
+//     subgroup32), then each thread's "above" count (warps above + the intra-warp tail);
+//     the bin straddling K sets head[1]; thread 0 also clears head[0] and sets head[1]=0
+//     when the whole histogram holds fewer than K values.
+//   shape 2: cand_gather_kernel — one element a thread over n: a value in bin >= head[1]
+//     claims a slot by atomicAdd(head[0]); the SLOT ORDER is a race in CUDA too (the test
+//     pins membership + values, never order).
+// The CUDA test's law (tests/ik2_kernels_test.cu:1317-1360): the K largest of 200058 are
+// among the reported candidates, spread / ties / flat-row (cnt == n) arms.
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 1024) in;
+
+layout(std430, binding = 0) readonly buffer X    { float v[]; } bx;
+layout(std430, binding = 1)           buffer PART { int   v[]; } bpart;   // shape 0 writes / shape 1 reads
+layout(std430, binding = 2)           buffer HEAD { int   v[]; } bhead;   // out[0]=count, out[1]=threshold bin
+layout(std430, binding = 3)           buffer IDX  { int   v[]; } bidx;    // the candidates' ids
+layout(std430, binding = 4)           buffer VAL  { float v[]; } bval;    // the candidates' values
+
+layout(push_constant) uniform PC {
+    uint shape; uint n; uint per; uint n_part;
+    float lo, inv_w;
+    uint K, cap;
+} pc;
+
+shared int h[1024];        // shape 0: the block's bins / shape 1: cnt[]
+shared int wcnt[32];       // shape 1: the warp sums
+
+const int NEG_INF_BITS = 0xFF800000;
+
+uint cand_bin(float x) {
+    return uint(min(1023, max(0, int((x - pc.lo) * pc.inv_w))));
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    if (pc.shape == 0u) {          // hist: one workgroup a part
+        h[t] = 0;
+        barrier();
+        const uint i0 = gl_WorkGroupID.x * pc.per, i1 = min(pc.n, i0 + pc.per);
+        for (uint i = i0 + t; i < i1; i += 1024u)
+            atomicAdd(h[cand_bin(bx.v[i])], 1);
+        barrier();
+        bpart.v[gl_WorkGroupID.x * 1024u + t] = h[t];
+        return;
+    }
+    if (pc.shape == 1u) {          // threshold: one workgroup, a thread a bin
+        int c = 0;
+        for (uint b = 0u; b < pc.n_part; ++b) c += bpart.v[b * 1024u + t];
+        h[t] = c;
+        barrier();
+        int ws = c;
+        for (uint o = 16u; o >= 1u; o >>= 1u) ws += int(subgroupShuffleXor(uint(ws), o));
+        const uint lane = t & 31u, warp = t >> 5u;
+        if (lane == 0u) wcnt[warp] = ws;
+        barrier();
+        int above = 0;
+        for (uint w = warp + 1u; w < 32u; ++w) above += wcnt[w];
+        for (uint i = t + 1u; i < (warp + 1u) * 32u; ++i) above += int(h[i]);
+        if (above < int(pc.K) && above + c >= int(pc.K)) bhead.v[1] = int(t);
+        if (t == 0u) {
+            bhead.v[0] = 0;
+            if (above + c < int(pc.K)) bhead.v[1] = 0;
+        }
+        return;
+    }
+    // shape 2: gather — one element a thread over n
+    const uint i = gl_WorkGroupID.x * 1024u + t;
+    if (i >= pc.n) return;
+    const float v = bx.v[i];
+    if (cand_bin(v) < uint(bhead.v[1])) return;
+    const uint at = uint(atomicAdd(bhead.v[0], 1));
+    if (at < pc.cap) { bidx.v[at] = int(i); bval.v[at] = v; }
+}
