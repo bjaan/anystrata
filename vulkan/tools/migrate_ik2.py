@@ -178,3 +178,19 @@ if __name__ == "__main__":
     vk.mkdir(parents=True, exist_ok=True)
     migrate(ik / "ik2_main.cu", vk / "main_vk.cpp", "ik2_main.cu")
     migrate(ik / "ik2_draft.cu", vk / "draft_vk.cpp", "ik2_draft.cu")
+    # vk-only debug arms (IK2_NO_LOOP, IK2_DUMP_MSG: the bring-up instrumentation the CUDA
+    # tree does not carry) re-applied from the committed patch. A hunk that no longer lands
+    # means the CUDA source moved under an arm: fail loudly, never regenerate them away
+    # (the drift that ate IK2_NO_LOOP once). Update the patch with
+    #   (cd vulkan && diff -u <(python3 tools/migrate_ik2.py-to-stdout) src/ik2/main_vk.cpp)
+    # i.e. regenerate, diff the working file against the fresh generation, save as
+    # src/ik2/vk-arms.patch.
+    arms = vk / "vk-arms.patch"
+    if arms.exists():
+        import subprocess
+        r = subprocess.run(["patch", "-p1", "-s", "--no-backup-if-mismatch", "-i", str(arms)],
+                           cwd=vk.parent, capture_output=True, text=True)
+        if r.returncode != 0:
+            sys.exit(f"vk-arms.patch did not apply cleanly onto the regenerated tree:\n{r.stdout}{r.stderr}"
+                     " — re-derive the patch against the new generation (see the comment above)")
+        print("vk-arms.patch re-applied (the bring-up debug arms)")

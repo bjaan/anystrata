@@ -366,6 +366,12 @@ inline bool dual() { return g_ep || g_tp; }
 std::vector<uint8_t> g_ep_own;
 inline int ep_owner(int l, int e) { return g_ep_own[(size_t) l * g_pop_E_ep + e]; }
 bool g_flash = true;   // IK2_FLASH=0: the prefill's attention (FP16 KV) through the logits in memory and cuBLAS, not fused
+// IK2_DUMP_MSG=n (Vulkan bring-up arm, RESUME-7.4 probe (a)): at every looped-core pass boundary,
+// read back the saved rows and CHECK the wiring against its source — lp_pre against the stream it
+// was saved from, each lp_bank row against the blk() row it was copied from — and print the first
+// mismatch (or "bank OK"). The compat lane's D2D copies are sync here, so the check sees exactly
+// what the message pass will read. n > 1 additionally writes the bank/msg rows to the --dump dir.
+int g_dump_msg = 0;
 int g_n_sm = 0;
 bool g_group = true;   // IK2_GROUP=0: 2 .. 8 tokens' experts a slot at a time, their attention a head at a time
 bool g_group_exp = true, g_group_attn = true;   // (IK2_GROUP=1: the experts grouped only, 2: the attention only)
@@ -3032,6 +3038,14 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
     };
 
     int nb_pre = 0, n_bank = 0;   // (a looped core: the blocks before it, the states of the pass before's bank)
+    // IK2_DUMP_MSG (Vulkan bring-up arm): the pass boundary's wiring, checked against its own
+    // sources. The compat lane's D2D copies are submit-and-wait, so a read-back here sees exactly
+    // what the message pass reads. (1) after the restore, W.h must be the stream saved at the
+    // pass's first visit, byte for byte; (2) every lp_bank row must be the blk() row (or the
+    // final stream) it was copied from; (3) IK2_DUMP_MSG>1 writes the bank rows and the message
+    // rows to the --dump dir, where the double fold of the same rows (the file's lp_query weights
+    // via ref/load.py) scores them offline. RESUME-7.4's probe (a).
+    std::vector<float> pre_ref;
     for (int vis = 0; vis < c.n_visit; ++vis) {
         const int l = M.V[vis].l;   // (the layer: its weights, its experts in the cache; the state is the visit's)
         Layer& Ly = bind_visit(M, vis);
@@ -3058,6 +3072,10 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             if (M.V[vis].pass == 0) {
                 nb_pre = nb;
                 CU(cudaMemcpyAsync(W.lp_pre, W.h, TC * 4, cudaMemcpyDeviceToDevice, g_s));
+                if (g_dump_msg) {
+                    pre_ref.resize(TC);
+                    CU(cudaMemcpy(pre_ref.data(), W.h, TC * 4, cudaMemcpyDeviceToHost));
+                }
             } else {
                 n_bank = 0;
                 for (int i = nb_pre + 1; i < nb; ++i, ++n_bank)
@@ -3066,6 +3084,39 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                 ++n_bank;
                 CU(cudaMemcpyAsync(W.h, W.lp_pre, TC * 4, cudaMemcpyDeviceToDevice, g_s));
                 nb = nb_pre;
+                if (g_dump_msg) {   // the wiring check: the restored stream and every bank row
+                    const int p = M.V[vis].pass;
+                    std::vector<float> cur(TC), ref(TC);
+                    CU(cudaMemcpy(cur.data(), W.h, TC * 4, cudaMemcpyDeviceToHost));
+                    int bad = -1;
+                    for (size_t j = 0; j < TC; ++j) if (cur[j] != pre_ref[j]) { bad = (int) j; break; }
+                    if (bad >= 0) {
+                        std::fprintf(stderr, "DUMP_MSG pass %d: lp_pre restore MISMATCH at %d: %.9g vs %.9g\n",
+                                     p, bad, cur[bad], pre_ref[bad]);
+                        std::fflush(stderr);
+                    }
+                    int nbad = 0;
+                    for (int k = 0; k < n_bank - 1; ++k) {   // the blk rows (the last row is the final stream: its source is gone, dump-only)
+                        CU(cudaMemcpy(cur.data(), W.lp_bank + (size_t) k * TC, TC * 4, cudaMemcpyDeviceToHost));
+                        CU(cudaMemcpy(ref.data(), blk(nb_pre + 1 + k), TC * 4, cudaMemcpyDeviceToHost));
+                        int m2 = -1;
+                        for (size_t j = 0; j < TC; ++j) if (cur[j] != ref[j]) { m2 = (int) j; break; }
+                        if (m2 >= 0) {
+                            ++nbad;
+                            std::fprintf(stderr, "DUMP_MSG pass %d: bank row %d (blk %d) MISMATCH at %d: %.9g vs %.9g\n",
+                                         p, k, nb_pre + 1 + k, m2, cur[m2], ref[m2]);
+                            std::fflush(stderr);
+                        }
+                    }
+                    if (bad < 0 && !nbad) std::fprintf(stderr, "DUMP_MSG pass %d: restore OK, %d bank rows OK\n", p, n_bank - 1), std::fflush(stderr);
+                    if (g_dump_msg > 1) {   // every bank row, the final-stream row included (offline: vs blk.<prevvis>.out)
+                        for (int k = 0; k < n_bank; ++k) {
+                            CU(cudaMemcpy(cur.data(), W.lp_bank + (size_t) k * TC, TC * 4, cudaMemcpyDeviceToHost));
+                            FILE* f = std::fopen((dump + "/pass" + std::to_string(p) + ".bank" + std::to_string(k) + ".f32").c_str(), "wb");
+                            if (f) { std::fwrite(cur.data(), 4, TC, f); std::fclose(f); }
+                        }
+                    }
+                }
             }
         }
         if (M.V[vis].pass > 0) {   // the layer's messages: q's, k's, v's, the MoE's
@@ -3075,6 +3126,13 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             k::attn_res(st, n_bank, Ly.lp_query, 2, T, C, 1e-6f, W.lp_msg, g_s);
             k::attn_res(st, n_bank, Ly.lp_query + (size_t) 2 * C, 2, T, C, 1e-6f, W.lp_msg + 2 * TC, g_s);
             msg = W.lp_msg;
+            if (g_dump_msg > 1) {   // the message rows this layer gates its inputs with (probe (a))
+                const size_t n4 = 4 * TC;
+                std::vector<float> mrow(n4);
+                CU(cudaMemcpy(mrow.data(), W.lp_msg, n4 * 4, cudaMemcpyDeviceToHost));
+                FILE* f = std::fopen((dump + "/pass" + std::to_string(M.V[vis].pass) + ".msg" + std::to_string(vis) + ".f32").c_str(), "wb");
+                if (f) { std::fwrite(mrow.data(), 4, n4, f); std::fclose(f); }
+            }
         }
         // (the drafter's taps: the stream at the start of layers 5, 11, .., 41 - and of a looped model's visits 5, 23
         // and 41, its mtp_config's target_layer_ids)
@@ -4134,6 +4192,7 @@ int main(int argc, char** argv) {
     }
     g_prof = getenv("IK2_PROF") && std::atoi(getenv("IK2_PROF"));
     g_flash = !(getenv("IK2_FLASH") && !std::atoi(getenv("IK2_FLASH")));
+    g_dump_msg = getenv("IK2_DUMP_MSG") ? std::atoi(getenv("IK2_DUMP_MSG")) : 0;
     g_mv = !getenv("IK2_MV") || std::atoi(getenv("IK2_MV"));
     g_group = !getenv("IK2_GROUP") || std::atoi(getenv("IK2_GROUP"));
     if (getenv("IK2_GROUP")) {
