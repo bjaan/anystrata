@@ -61,6 +61,39 @@ the uint2 word-pair stride bug it caught is recorded in that commit).
   main additionally needs post-restart-verify.sh re-run green (compat headers
   + vk_blas changed).
 
+## State at session end 3 (2026-12-03)
+- ctest 37/37 green (33 -> 37: five new ik2 parity entries); 45 kernels ported
+  parity-green (30 + batch-1's eight + moe_combine/conv_hist_after + the route trio +
+  argmax_rows + cand_topk); roster 48 contract traps + 6 internal.
+- NEW LAW (wrote itself): migrate_ik2.py re-applies src/ik2/vk-arms.patch after every
+  regeneration and FAILS if a hunk does not land — the committed main_vk.cpp carried the
+  IK2_NO_LOOP arm unrecorded, and one regeneration silently ate it (the round-trip is now
+  proven byte-exact; add new vk-only arms by extending that patch, never by hand alone).
+- IK2_DUMP_MSG (probe (a), now in the patch): forward() reads back lp_pre/lp_bank at every
+  pass boundary and checks them against their sources (the compat lane's copies are
+  submit-and-wait, so the check sees exactly what the message pass reads); =2 also writes
+  pass<P>.bank<k>.f32 + pass<P>.msg<vis>.f32 to the --dump dir. The offline scorer is
+  /home/bert/.hermes/cache/scratch/ik2_msg_score.py (double attn_res fold of the bank rows
+  against the GGUF's lp_query weights via ref/load.py; the bank rows themselves are the
+  blk.<visit>.out dumps, so the whole chain scores with no CUDA box).
+- THE MEASUREMENT: the instrumented 399-token teacher-force on the old-layout file was
+  IN FLIGHT at session end (leg.sh waiting at the engine gate: the desktop holds ~6 GB;
+  /home/bert/.hermes/cache/scratch/ik2-dump-a/run.log). First actions in the next session:
+    1. grep DUMP_MSG /home/bert/.hermes/cache/scratch/ik2-dump-a/run.log
+       ("restore OK, N bank rows OK" x2 = the D2D wiring is NOT the bug -> probe (b)/(c);
+        a MISMATCH line localizes it to one row/element).
+    2. python3 /home/bert/.hermes/cache/scratch/ik2_ppl.py <dump-dir>  (PPL ~6.43 = true)
+    3. python3 /home/bert/.hermes/cache/scratch/ik2_msg_score.py <dump-dir>  (the fold).
+- rope_neox law learned (measured): the head_norm_rope f32 Cody-Waite does NOT reach
+  Inkling positions (q*2pi stops being exact past ~700 turns; pos goes to 1e6) — the
+  reduction runs in double on RADV (exact f64 ops; worst 0.47 of the 1e-6+1e-5|x| band).
+- Serve with IK2_FLASH=0 needs NO new kernel: the non-flash prefill branch is
+  to_f16 + attn_probs(_bias)_f16 (ported) + the cublas seam (CPU fallback green) — the
+  resume's serve line plus IK2_FLASH=0 should take a chat request end to end (verify).
+- argmax_rows arm-2/1 partials layout: values [0,groups), indices [groups,2*groups)
+  (CUDA's twin globals); argmax_sum's 1-row read unchanged (ibase = stride*groups_wg + base).
+- Files on disk unchanged; Option C stays dead (IQ3_XXS-old experts mix undecodable types).
+
 ## Next legs, in order
 0. THE LOOP WIRING BUG (the open item). State: the old-layout file
    (models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL-old.gguf, sha256
