@@ -1,0 +1,116 @@
+// ik2_route2.comp — the rank-arm route family in one module (three shapes):
+//   shape 0: route_rows_kernel  (ik2_kernels.cu:4932) — T workgroups x nt (nt = E rounded
+//     to 32): one token's K picks + weights.
+//   shape 1: route_token_kernel (:3839, block 0 — the fused route + route_gather): the same
+//     picks plus blob/tok/inv/sg/su/wt per pick. The x/packed/x_limbs block-1 arms are
+//     env-gated off by law (IK2_EXPERT_LIMB=0, experts_mma_fits -> false): the launcher
+//     refuses them by name.
+//   shape 2: route_gather_kernel (:3821) — one workgroup, a thread a slot i < S:
+//     blob[i] = tab[top[i]], tok[i] = i/K, inv[i] = i, sg/su = tables[e] (1.0 when the
+//     table is absent), wt[i] = w[i] * sd[top[i]] (1.0 when absent).
+// The CUDA fold transcribed exactly (the route.comp precise law): sigmoid = 1/(1+expf(-x))
+// with NO contraction into the +bias; the pick sum over sig[0..K) in order by thread 0
+// (unconditional, as CUDA's is — expert 0 may not be a pick); the weight
+// sl/(sum+1e-20)*scale left to right. Threads E..nt-1 keep CUDA's shape: v = -inf, never a
+// pick, present at every barrier (no early return past the first one). Every comparison is
+// exact integer logic on the same floats both sides compute — the picks and the tie rule
+// (greater value wins; equal value the lower expert id) are bit contracts, and CUDA's test
+// (tests/ik2_kernels_test.cu:405-444) pins route_token BIT-IDENTICAL to route+route_gather
+// over 40 tokens with ties among them.
+// The blob table holds WRAPPED pointers (arena offset + kPtrBias, the compat contract): the
+// kernel copies tab[e]'s two u32 words verbatim — the expert launchers resolve the table
+// host-side after a submit boundary (the doorbell law).
+#version 450
+
+layout(local_size_x = 256) in;   // nt = ceil(E/32)*32 <= 256 (E <= 256; the launcher refuses
+                                 // more by name — the model's E = 128; CUDA's nt reaches
+                                 // 1024 only for E up to 1024, off this engine's files)
+
+layout(std430, binding = 0)  readonly buffer LG   { float v[]; } blg;    // logits [T][E]
+layout(std430, binding = 1)  readonly buffer BIAS { float v[]; } bb;     // [E]
+layout(std430, binding = 2)           buffer TOP  { int   v[]; } bt;     // [T][K] (shape 2: read)
+layout(std430, binding = 3)           buffer W    { float v[]; } bwd;    // [T][K] (shape 2: read)
+layout(std430, binding = 4)  readonly buffer TAB  { uint  v[]; } btab;   // the blob table [E] u64
+layout(std430, binding = 5)  readonly buffer SGT  { float v[]; } bsgt;   // sg_t / su_t / sd_t
+layout(std430, binding = 6)  readonly buffer SUT  { float v[]; } bsut;
+layout(std430, binding = 7)  readonly buffer SDT  { float v[]; } bsdt;
+layout(std430, binding = 8)           buffer BLOB { uint  v[]; } bblob;  // gathered blob [S] u64
+layout(std430, binding = 9)           buffer GTOK { int   v[]; } btok;   // gathered tok
+layout(std430, binding = 10)          buffer GINV { int   v[]; } binv;   // gathered inv
+layout(std430, binding = 11)          buffer GSG  { float v[]; } bsg;    // gathered sg
+layout(std430, binding = 12)          buffer GSU  { float v[]; } bsu;    // gathered su
+layout(std430, binding = 13)          buffer GWT  { float v[]; } bwt;    // gathered wt
+
+layout(push_constant) uniform PC {
+    uint E, K, T, shape;
+    float scale;
+    uint S, K2, has_sg;
+    uint has_su, has_sd, pad2, pad3;
+} pc;
+
+shared float val[256];
+shared uint  pickf[256];
+shared float sig[24];   // the picks' sigmoids in pick order (K <= 16) + the sum at [K]
+
+const float NEG_INF = -uintBitsToFloat(0x7F800000u);
+
+float sigmoid_(float x) { precise float e = 1.0 + exp(-x); return 1.0 / e; }
+
+void main() {
+    const uint e = gl_LocalInvocationID.x;
+    if (pc.shape == 2u) {   // route_gather: one workgroup, a thread a slot (S <= 1024: CUDA
+                           // aborts past it; nt threads here, so S <= 256 per launch — the
+                           // launcher chunks? no: the engine's S = T*K <= 8*128; refuse >256)
+        const uint i = e;
+        if (i >= pc.S) return;
+        const uint ex = uint(bt.v[i]);
+        bblob.v[i * 2u] = btab.v[ex * 2u];
+        bblob.v[i * 2u + 1u] = btab.v[ex * 2u + 1u];
+        btok.v[i] = int(i / pc.K2);
+        binv.v[i] = int(i);
+        bsg.v[i] = pc.has_sg != 0u ? bsgt.v[ex] : 1.0;
+        bsu.v[i] = pc.has_su != 0u ? bsut.v[ex] : 1.0;
+        bwt.v[i] = bwd.v[i] * (pc.has_sd != 0u ? bsdt.v[ex] : 1.0);
+        return;
+    }
+    // shapes 0/1: one workgroup a token (CUDA: t = blockIdx.x)
+    const uint t = gl_WorkGroupID.x;
+    const float sl = e < pc.E ? sigmoid_(blg.v[t * pc.E + e]) : 0.0;
+    precise float v = e < pc.E ? sl + bb.v[e] : NEG_INF;
+    val[e] = v;
+    barrier();
+    // rank (every thread below nt computes it, CUDA's shape; e >= E: pick false)
+    uint rank = 0u;
+    if (e < pc.E) {
+        for (uint j = 0u; j < pc.E; ++j) {
+            const float o = val[j];
+            if (o > v || (o == v && j < e)) rank++;
+        }
+    }
+    const bool pick = e < pc.E && rank < pc.K;
+    pickf[e] = pick ? 1u : 0u;
+    barrier();   // CUDA's __syncthreads after the ballot flags land (lane 0's picked[warp] write)
+    uint pos = 0u;
+    for (uint j = 0u; j < e; ++j) pos += pickf[j];
+    if (pick) sig[pos] = sl;
+    barrier();
+    if (e == 0u) {   // CUDA's unconditional thread-0 sum (expert 0 may not be a pick)
+        float sum = 0.0;
+        for (uint k = 0u; k < pc.K; ++k) sum += sig[k];
+        sig[pc.K] = sum;
+    }
+    barrier();
+    if (!pick) return;
+    const float wk = sig[pos] / (sig[pc.K] + 1e-20) * pc.scale;
+    bt.v[t * pc.K + pos] = int(e);
+    bwd.v[t * pc.K + pos] = wk;
+    if (pc.shape == 1u) {   // route_token's gather half for this pick
+        bblob.v[pos * 2u] = btab.v[e * 2u];
+        bblob.v[pos * 2u + 1u] = btab.v[e * 2u + 1u];
+        btok.v[pos] = 0;
+        binv.v[pos] = int(pos);
+        bsg.v[pos] = pc.has_sg != 0u ? bsgt.v[e] : 1.0;
+        bsu.v[pos] = pc.has_su != 0u ? bsut.v[e] : 1.0;
+        bwt.v[pos] = wk * (pc.has_sd != 0u ? bsdt.v[e] : 1.0);
+    }
+}
