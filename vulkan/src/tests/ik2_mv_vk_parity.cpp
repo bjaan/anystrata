@@ -183,6 +183,65 @@ int run_decode_q8p(int n) {
     return diffs ? 1 : 0;
 }
 
+int run_mv_f16_rows(int N, int K, int T) {
+    std::mt19937 rng(7200 + N * 17 + K * 3 + T);
+    std::uniform_real_distribution<float> u(-2.0f, 2.0f);
+    const int x_ld = K + 8, y_ld = N + 4;   // strided like the block path's scratch
+    std::vector<float> x((size_t) T * x_ld, 0.0f);
+    for (auto& v : x) v = u(rng);
+    std::vector<uint16_t> w((size_t) N * K);
+    for (auto& v : w) v = f2h_rne(u(rng));
+    std::vector<float> yref((size_t) T * y_ld, 0.0f);
+    for (int t = 0; t < T; ++t)
+        for (int r = 0; r < N; ++r) {
+            double a = 0;
+            for (int i = 0; i < K; ++i) a += (double) h2f(w[(size_t) r * K + i]) * x[(size_t) t * x_ld + i];
+            yref[(size_t) t * y_ld + r] = (float) a;
+        }
+    vk::Arena& ar = vk::Arena::instance();
+    const uint64_t dw = ar.alloc((uint64_t) w.size() * 2), dx = ar.alloc((uint64_t) x.size() * 4),
+                   dy = ar.alloc((uint64_t) yref.size() * 4);
+    vk::copy_h2d((void*)(uintptr_t) dw, w.data(), (uint64_t) w.size() * 2, nullptr);
+    vk::copy_h2d((void*)(uintptr_t) dx, x.data(), (uint64_t) x.size() * 4, nullptr);
+    vk::fill_d((void*)(uintptr_t) dy, 0xFE, (uint64_t) yref.size() * 4, nullptr);
+    ik2::k::mv_f16_rows((const uint16_t*) strata_vk_compat::wrap((vk::DevicePtr) dw), N, K,
+                        (const float*) strata_vk_compat::wrap((vk::DevicePtr) dx), x_ld, T,
+                        (float*) strata_vk_compat::wrap((vk::DevicePtr) dy), y_ld, nullptr);
+    std::vector<float> got(yref.size());
+    vk::copy_d2h(got.data(), (void*)(uintptr_t) dy, (uint64_t) got.size() * 4, nullptr);
+    g_worst = 0;
+    for (int t = 0; t < T; ++t)
+        for (int r = 0; r < N; ++r)   // the y_ld padding is never written: compare rows only
+            check("mv_f16_rows", (size_t) t * y_ld + r, got[(size_t) t * y_ld + r], yref[(size_t) t * y_ld + r], 1e-3, 2e-4);
+    std::printf("mv_f16_rows N=%d K=%d T=%d: worst %.3f of bound (%zu) %s\n", N, K, T, g_worst, g_at,
+                g_worst < 1 ? "PASS" : "FAIL");
+    return g_worst >= 1;
+}
+
+int run_limbs_rows(int T, int C) {
+    std::mt19937 rng(7800 + T * 31 + C);
+    std::uniform_real_distribution<float> u(-6.0f, 6.0f);
+    std::vector<float> x((size_t) T * C);
+    for (auto& v : x) v = u(rng);
+    vk::Arena& ar = vk::Arena::instance();
+    const uint64_t dx = ar.alloc((uint64_t) x.size() * 4), dout = ar.alloc((uint64_t) x.size() * 4);
+    vk::copy_h2d((void*)(uintptr_t) dx, x.data(), (uint64_t) x.size() * 4, nullptr);
+    vk::fill_d((void*)(uintptr_t) dout, 0xFE, (uint64_t) x.size() * 4, nullptr);
+    ik2::k::f16_limbs_rows((const float*) strata_vk_compat::wrap((vk::DevicePtr) dx), T, C,
+                           (uint16_t*) strata_vk_compat::wrap((vk::DevicePtr) dout), nullptr);
+    std::vector<uint16_t> got((size_t) T * 2 * C);
+    vk::copy_d2h(got.data(), (void*)(uintptr_t) dout, (uint64_t) got.size() * 2, nullptr);
+    long long diffs = 0;
+    for (int t = 0; t < T; ++t)
+        for (int c = 0; c < C; ++c) {
+            const uint16_t hi = f2h_rne(x[(size_t) t * C + c]);
+            if (got[(size_t) t * 2 * C + c] != hi) ++diffs;
+            if (got[(size_t) t * 2 * C + C + c] != f2h_rne(x[(size_t) t * C + c] - h2f(hi))) ++diffs;
+        }
+    std::printf("f16_limbs_rows T=%d C=%d (bit-exact): %s (%lld diffs)\n", T, C, diffs ? "FAIL" : "PASS", diffs);
+    return diffs ? 1 : 0;
+}
+
 }  // namespace
 
 int main() {
@@ -190,6 +249,8 @@ int main() {
     bad += run_mv_f16(40, 256);          // the CUDA test's shape
     bad += run_mv_f16(128, 2304);        // the model's router width
     bad += run_mv_f16(3, 128);
+    bad += run_mv_f16_rows(48, 2304, 8); // the block path: the router/dyn taps over a window
+    bad += run_limbs_rows(8, 2304);
     bad += run_decode_q8p(256);
     bad += run_decode_q8p(2304 * 64);
     bad += run_mv_q8p(24, 256, false, false);

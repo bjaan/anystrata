@@ -20,7 +20,7 @@ constexpr int kNB = 17;   // the mv.comp binding count
 
 const strata::vk::Kernel& pl() {
     static const strata::vk::Kernel k = strata::vk::kernel_load("ik2_mv", ik2_mv_spv, ik2_mv_spv_len,
-                                                                kNB, 68, 128, true);   // force_subgroup32
+                                                                kNB, 80, 128, true);   // force_subgroup32
     return k;
 }
 
@@ -29,6 +29,7 @@ struct Pc {
     uint32_t c0_r0, c0_n, c0_heads, c0_dyn, c0_res;
     uint32_t c1_r0, c1_n, c1_heads, c1_dyn, c1_res;
     uint32_t a0_r0, a0_n, a1_r0, a1_n;
+    uint32_t x_ld, y_ld, T;
 };
 
 // bind a slot to a present buffer (with its span) or a 4-byte dummy of the base
@@ -53,7 +54,36 @@ void mv_f16(const uint16_t* W, int N, int K, const float* x, float* y, cudaStrea
     B.set(2, x, (uint64_t) K * 4);              // the input row
     B.set(3, y, (uint64_t) N * 4);
     Pc pc{}; pc.shape = 0u; pc.N = (uint32_t) N; pc.K = (uint32_t) K;
+    pc.x_ld = (uint32_t) K; pc.y_ld = (uint32_t) N; pc.T = 1u;   // (shape 0: one row, the tok term is 0)
     strata::vk::kernel_launch_sized_rw(pl(), (N + 3) / 4, B.bufs, B.sizes, 1u << 3, kNB, &pc);
+}
+
+// mv_f16_rows (contract ik2_kernels.cuh:447; CUDA :3712/6247): T input rows x the same W,
+// the outputs strided by y_ld. The CUDA grid is dim3(ceil(N/4), T); shape 3 of the .comp.
+void mv_f16_rows(const uint16_t* W, int N, int K, const float* x, int x_ld, int T, float* y, int y_ld,
+                 cudaStream_t s) {
+    if (N <= 0 || T <= 0) return;
+    (void) s;
+    Binder B(x);
+    B.set(0, W, (uint64_t) N * K * 2);
+    B.set(2, x, (uint64_t) ((uint64_t) (T - 1) * x_ld + K) * 4);
+    B.set(3, y, (uint64_t) ((uint64_t) (T - 1) * y_ld + N) * 4);
+    Pc pc{}; pc.shape = 3u; pc.N = (uint32_t) N; pc.K = (uint32_t) K;
+    pc.x_ld = (uint32_t) x_ld; pc.y_ld = (uint32_t) y_ld; pc.T = (uint32_t) T;
+    const int nb = (N + 3) / 4;
+    strata::vk::kernel_launch_sized_rw(pl(), nb * T, B.bufs, B.sizes, 1u << 3, kNB, &pc);
+}
+
+// f16_limbs_rows (contract ik2_kernels.cuh; CUDA :3722/6252): T rows of C -> out [T][2C]
+// hi|lo limbs. shape 4 of the .comp; N = T*C.
+void f16_limbs_rows(const float* x, int T, int C, uint16_t* out, cudaStream_t s) {
+    if (T <= 0 || C <= 0) return;
+    (void) s;
+    Binder B(x);
+    B.set(2, x, (uint64_t) (uint64_t) T * C * 4);
+    B.set(6, out, (uint64_t) (uint64_t) T * 2 * C * 2);   // O16
+    Pc pc{}; pc.shape = 4u; pc.N = (uint32_t) ((uint64_t) T * C); pc.K = (uint32_t) C;
+    strata::vk::kernel_launch_sized_rw(pl(), (int) (((uint64_t) T * C + 255) / 256), B.bufs, B.sizes, 1u << 6, kNB, &pc);
 }
 
 void mv_q8p_conv(const int8_t* q, const uint16_t* d, int N, int K, const float* x, float* y, const MvConv& c0,

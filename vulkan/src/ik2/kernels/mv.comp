@@ -51,6 +51,7 @@ layout(push_constant) uniform PC {
     uint c0_r0, c0_n, c0_heads, c0_dyn, c0_res;
     uint c1_r0, c1_n, c1_heads, c1_dyn, c1_res;
     uint a0_r0, a0_n, a1_r0, a1_n;
+    uint x_ld, y_ld, T;   // the *_rows arms: the input/output row strides and the token count
 } pc;
 
 #include "ik2_fp.glslh"
@@ -119,6 +120,30 @@ bool conv1(float x_new, uint row) {
 }
 
 void main() {
+    if (pc.shape == 4u) {   // f16_limbs_rows (CUDA :3722 grid(ceil(T*C/256)) x 256): element-
+                           // wise over T*C; out[t*2C + c] = hi, out[t*2C + C + c] = lo. C is
+                           // even, so the two streams are independent even-aligned regions:
+                           // thread handles ADJACENT pair (i0, i0+1) of the flattened index and
+                           // fills each stream's word fully (the packed-word law). N = T*C.
+        const uint i0 = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x * 2u;
+        if (i0 >= pc.N) return;
+        const uint C = pc.K;
+        const uint t0 = i0 / C, c0 = i0 - t0 * C;
+        const float x0 = bx.v[i0];
+        const uint h0 = ik2_f16_rn_bits(x0), l0 = ik2_f16_rn_bits(x0 - ik2_half_bits_to_f(h0));
+        uint wh = h0, wl = l0;
+        if (i0 + 1u < pc.N) {
+            const float x1 = bx.v[i0 + 1u];
+            const uint h1 = ik2_f16_rn_bits(x1);
+            wh |= h1 << 16u;
+            wl |= ik2_f16_rn_bits(x1 - ik2_half_bits_to_f(h1)) << 16u;
+        }
+        // hi stream: word (t*2C + c)/2; lo stream: word (t*2C + C + c)/2. i0,i0+1 share t and
+        // fill one word only when c0 is even (C even keeps the pair in-row: c0+1 < C).
+        bo.v[(t0 * 2u * C + c0) >> 1u] = wh;
+        bo.v[(t0 * 2u * C + C + c0) >> 1u] = wl;
+        return;
+    }
     if (pc.shape == 2u) {   // decode_q8p_f16: n elements over grid x 256 (two a thread)
         const uint i0 = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x * 2u;
         if (i0 >= pc.N) return;   // N = n
@@ -135,19 +160,25 @@ void main() {
     }
 
     const uint warp = gl_LocalInvocationID.x >> 5u, lane = gl_LocalInvocationID.x & 31u;
-    const uint row = gl_WorkGroupID.x * 4u + warp;
+    // mv_f16_rows (shape 3; CUDA :3712 grid dim3(ceil(N/4), T) x 128): the CUDA grid's y is
+    // the token — flattened x-fastest as wg = b.x + b.y * ceil(N/4) (the attn_res law).
+    const uint nb = (pc.N + 3u) / 4u;
+    const uint bxx = pc.shape == 3u ? gl_WorkGroupID.x % nb : gl_WorkGroupID.x;
+    const uint tok = pc.shape == 3u ? gl_WorkGroupID.x / nb : 0u;
+    const uint row = bxx * 4u + warp;
     if (row >= pc.N) return;
     const uint K = pc.K;
 
-    if (pc.shape == 0u) {   // mv_f16
+    if (pc.shape == 0u || pc.shape == 3u) {   // mv_f16 (one input row) / mv_f16_rows (T of them)
         const uint wbase = row * K;
+        const uint xbase = tok * pc.x_ld;     // (shape 0: x_ld = K, tok = 0)
         float a = 0.0;
         for (uint i = lane; i < K; i += 32u) {
             const float wv = ik2_half_bits_to_f(ik2_u16_at(bq.v[(wbase + i) >> 1u], wbase + i));
-            a = fma(wv, bx.v[i], a);   // CUDA: a += h2f(w[i]) * x[i] (fused)
+            a = fma(wv, bx.v[xbase + i], a);   // CUDA: a += h2f(w[i]) * xt[i] (fused)
         }
         a = wsum_(a);
-        if (lane == 0u) by.v[row] = a;
+        if (lane == 0u) by.v[tok * pc.y_ld + row] = a;   // (shape 0: y_ld = N)
         return;
     }
 
