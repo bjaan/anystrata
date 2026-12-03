@@ -62,6 +62,7 @@ PORTED = {"ik2::k::to_f16", "ik2::k::decode_f16", "ik2::k::rms", "ik2::k::rms_f1
               "ik2::k::attn_multi_f16", "ik2::k::attn_decode_f16",
               "ik2::k::gate_mul", "ik2::k::gate_mul_f16",
               "ik2::k::attn_res", "ik2::k::attn_res_jobs", "ik2::k::attn_res_rms_f16",
+              "ik2::k::attn_res_jobs_block",
               "ik2::k::route",
               "ik2::k::experts_gate_up_swiglu_g",
               "ik2::k::experts_down_g",

@@ -186,6 +186,51 @@ int run_case_jobs(int jobs, int nq, int C) {
     return pass ? 0 : 1;
 }
 
+// attn_res_jobs_block vs per-job attn_res at the window's T: the block message pass, the
+// same law as run_case_jobs generalized to T>1 (the CUDA launcher :6229 is launch_attn_res
+// with the window's T; the .comp's (T, jobs) flattening is the CUDA grid's own shape).
+int run_case_jobs_block(int jobs, int nq, int T, int C) {
+    const int n = 9;
+    std::mt19937 rng(1777 + jobs * 13 + T);
+    std::uniform_real_distribution<float> u(-1.5f, 1.5f);
+    std::vector<std::vector<float>> st(n, std::vector<float>((size_t) T * C));
+    for (auto& s : st) for (auto& v : s) v = u(rng) + 1.0f;
+    std::vector<float> q((size_t) jobs * nq * C);
+    for (auto& v : q) v = u(rng) * 0.1f;
+    const float eps = 1e-6f;
+    vk::Arena& a = vk::Arena::instance();
+    const uint64_t st_sz = (uint64_t) T * C * 4;
+    std::vector<uint64_t> ds(n);
+    ik2::k::ResStates rs{};
+    for (int i = 0; i < n; ++i) {
+        ds[i] = a.alloc(st_sz);
+        vk::copy_h2d((void*)(uintptr_t) ds[i], st[i].data(), st_sz, nullptr);
+        rs.st[i] = (const float*) strata_vk_compat::wrap((vk::DevicePtr) ds[i]);
+    }
+    const uint64_t dq = a.alloc((uint64_t) q.size() * 4);
+    vk::copy_h2d((void*)(uintptr_t) dq, q.data(), (uint64_t) q.size() * 4, nullptr);
+    const uint64_t out_sz = (uint64_t) jobs * nq * T * C * 4;
+    const uint64_t djobs = a.alloc(out_sz), done = a.alloc(out_sz);
+    vk::fill_d((void*)(uintptr_t) djobs, 0xFE, out_sz, nullptr);
+    vk::fill_d((void*)(uintptr_t) done, 0xFE, out_sz, nullptr);
+    ik2::k::attn_res_jobs_block(rs, n, (const float*) strata_vk_compat::wrap((vk::DevicePtr) dq), nq, jobs, T, C, eps,
+                                (float*) strata_vk_compat::wrap((vk::DevicePtr) djobs), nullptr);
+    const uint64_t row_sz = (uint64_t) nq * T * C * 4;   // a job's outputs [nq][T][C]
+    for (int jb = 0; jb < jobs; ++jb)
+        ik2::k::attn_res(rs, n,
+                         (const float*) strata_vk_compat::wrap((vk::DevicePtr) (dq + (uint64_t) jb * nq * C * 4)),
+                         nq, T, C, eps,
+                         (float*) strata_vk_compat::wrap((vk::DevicePtr) (done + (uint64_t) jb * row_sz)), nullptr);
+    std::vector<float> ga((size_t) jobs * nq * T * C), gb(ga.size());
+    vk::copy_d2h(ga.data(), (void*)(uintptr_t) djobs, out_sz, nullptr);
+    vk::copy_d2h(gb.data(), (void*)(uintptr_t) done, out_sz, nullptr);
+    long long diff = 0;
+    for (size_t i = 0; i < ga.size(); ++i) if (std::memcmp(&ga[i], &gb[i], 4) != 0) ++diff;
+    std::printf("attn_res_jobs_block jobs=%d nq=%d T=%d: bit-identical to per-job attn_res: %s (%lld diffs)\n",
+                jobs, nq, T, diff ? "FAIL" : "PASS", diff);
+    return diff ? 1 : 0;
+}
+
 }  // namespace
 
 int main() {
@@ -201,6 +246,7 @@ int main() {
         for (int nq : {1, 3})
             bad += run_case(n, nq, T, C, false, false);
     bad += run_case_jobs(24, 2, C);   // the loop path: 24 jobs of 2 queries (the message pass)
+    bad += run_case_jobs_block(24, 2, 8, C);   // the block path's message pass (kBlockMax window)
     bad += run_case(9, 1, T, C, true, true);
     bad += run_case(9, 3, T, C, true, false);
     std::printf("ik2_attn_res_vk_parity %s\n", bad ? "FAIL" : "PASS");

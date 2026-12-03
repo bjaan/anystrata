@@ -85,6 +85,15 @@ void attn_res_jobs(const ResStates& states, int n, const float* q, int nq, int j
     launch(states, n, q, nq, 1, C, eps, 0.0f, out, RmsOuts{}, false, jobs);
 }
 
+// attn_res_jobs_block (contract ik2_kernels.cuh:213; CUDA ik2_kernels.cu:6229): the block
+// path's message pass — the same launch_attn_res<false> with the window's T and jobs = the
+// core's layers; the .comp's (T, jobs) flattening is already the CUDA grid's shape.
+void attn_res_jobs_block(const ResStates& states, int n, const float* q, int nq, int jobs, int T, int C, float eps,
+                         float* out, cudaStream_t s) {
+    (void) s;
+    launch(states, n, q, nq, T, C, eps, 0.0f, out, RmsOuts{}, false, jobs);
+}
+
 void attn_res_rms_f16(const ResStates& states, int n, const float* q, int nq, int T, int C, float res_eps,
                       float rms_eps, const RmsOuts& outs, cudaStream_t s) {
     (void) s;
