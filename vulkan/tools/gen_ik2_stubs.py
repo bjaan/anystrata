@@ -79,7 +79,7 @@ PORTED = {"ik2::k::to_f16", "ik2::k::decode_f16", "ik2::k::rms", "ik2::k::rms_f1
               "ik2::k::moe_combine", "ik2::k::conv_hist_after",
               "ik2::k::route_rows", "ik2::k::route_token", "ik2::k::route_gather",
               "ik2::k::argmax_rows", "ik2::k::cand_topk",
-              "ik2::k::rnn_inputs", "ik2::k::rnn_gates"}
+              "ik2::k::rnn_inputs", "ik2::k::rnn_gates", "ik2::k::moe_combine_conv"}
 
 def ast_of(header):
     tu = tempfile.NamedTemporaryFile("w", suffix=".cpp", delete=False)

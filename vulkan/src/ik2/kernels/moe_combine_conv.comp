@@ -1,0 +1,44 @@
+// ik2_moe_combine_conv.comp — moe_combine_conv_kernel of src/ik2/ik2_kernels.cu:1780
+// behind ik2::k::moe_combine_conv (launcher :5365: ceil(C/128) x 128): one column a thread
+// over C — the combine (sum_k wt[k] * y[inv[k]*C + c], the moe_combine_f32 fold) then the
+// one-step conv recurrence (w0*h0 + w1*h1 + w2*h2 + w3*a [+ res], conv4.comp's exact
+// left-fold transcription) and the history roll (h0<-h1, h1<-h2, h2<-a). The CUDA test's
+// law (tests/ik2_kernels_test.cu:1243-1247): BIT-IDENTICAL to moe_combine_f32 then
+// conv4_res — so both folds are the ports' own transcriptions, reused here line for line
+// (the combine: the precise wt*y left fold; the conv: the four-term precise fold, no
+// contraction across steps, then the res add).
+#version 450
+
+layout(local_size_x = 128) in;   // CUDA's block width for this kernel
+
+layout(std430, binding = 0) readonly buffer Y   { float v[]; } by;
+layout(std430, binding = 1) readonly buffer INV { int   v[]; } bi;
+layout(std430, binding = 2) readonly buffer WT  { float v[]; } bw;
+layout(std430, binding = 3)           buffer HIST { float v[]; } bh;
+layout(std430, binding = 4) readonly buffer W   { float v[]; } bwc;   // conv weights [C][4]
+layout(std430, binding = 5) readonly buffer RES { float v[]; } br;    // dummy when has_res = 0
+layout(std430, binding = 6)           buffer OUT { float v[]; } bo;
+
+layout(push_constant) uniform PC { uint C, K, has_res; } pc;
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    if (c >= pc.C) return;
+    // the combine (moe_combine_f32's fold)
+    float a = 0.0;
+    for (uint k = 0u; k < pc.K; ++k) {
+        const uint row = uint(max(bi.v[k], 0));
+        precise float p = bw.v[k] * by.v[row * pc.C + c];
+        a += p;
+    }
+    // the conv step (conv4.comp's fold): a is the new x
+    const float h0 = bh.v[c], h1 = bh.v[pc.C + c], h2 = bh.v[2u * pc.C + c];
+    const uint wc = c * 4u;
+    precise float b = bwc.v[wc] * h0;
+    precise float d = b + bwc.v[wc + 1u] * h1;
+    precise float e = d + bwc.v[wc + 2u] * h2;
+    precise float f = e + bwc.v[wc + 3u] * a;
+    if (pc.has_res != 0u) { precise float g = f + br.v[c]; f = g; }
+    bo.v[c] = f;
+    bh.v[c] = h1; bh.v[pc.C + c] = h2; bh.v[2u * pc.C + c] = a;
+}
