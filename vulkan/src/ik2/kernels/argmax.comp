@@ -73,6 +73,31 @@ void main() {
     float best = -uintBitsToFloat(0x7F800000u);
     uint idx = 0x7FFFFFFFu;
 
+    if (pc.arm == 2u) {
+        // argmax_rows_part_kernel (:4132): the CUDA grid is dim3(B, n_rows) x-fastest — the
+        // flattened group g = bx + by*B: bx = g % B, r = g / B; the row's fold is arm 0's
+        // shape with gstride = B*256; the partial slot is r*B + bx = g exactly. The PART
+        // buffer holds values at [0, groups) and indices at [groups, 2*groups) — groups =
+        // gl_NumWorkGroups.x = B*rows (CUDA's twin globals g_argmax_v / g_argmax_i, each
+        // [rows*B]); arm 1's final reads them with stride_partials = groups. flags:
+        // n_cols | (single_block ? 1<<24 : 0).
+        const uint B = pc.n;                       // (arm 2: n carries the partials-per-row B)
+        const uint bx = gl_WorkGroupID.x % B, r = gl_WorkGroupID.x / B;
+        const uint base = r * pc.stride_partials;  // (arm 2: stride = the row's ld, elements)
+        const uint gtid2 = bx * 256u + gl_LocalInvocationID.x;
+        const uint gstride2 = B * 256u;
+        const uint n_cols = pc.flags & 0xFFFFFFu;
+        for (uint v = gtid2; v < n_cols; v += gstride2)
+            better(ba.v[base + v], v, best, idx);
+        block_reduce(best, idx);
+        if (gl_LocalInvocationID.x == 0u) {
+            if ((pc.flags & 0x1000000u) != 0u) bo.v[r] = int(idx);   // (B == 1: the row's answer)
+            else { bp.v[gl_WorkGroupID.x] = best;
+                   bp.v[gl_NumWorkGroups.x + gl_WorkGroupID.x] = float(int(idx)); }
+        }
+        return;
+    }
+
     if (pc.arm == 0u) {
         for (uint v = gtid; v < pc.n; v += gstride) better(val_at(v), v, best, idx);
         block_reduce(best, idx);
@@ -83,10 +108,14 @@ void main() {
         return;
     }
 
-    // final: this block reduces its row's partials (stride = stride_partials; row = wg.x)
+    // final: this block reduces its row's partials (stride = stride_partials; row = wg.x).
+    // The index block sits after ALL rows' values: base_i = stride * gl_NumWorkGroups.x +
+    // base — argmax_sum (1 row) reads [B + j] exactly as before; argmax_rows (arm 2 wrote
+    // values at g and indices at groups + g, groups = stride * rows) reads [B*rows + r*B + j].
     const uint base = gl_WorkGroupID.x * pc.stride_partials;
+    const uint ibase = pc.stride_partials * gl_NumWorkGroups.x + base;
     for (uint j = gl_LocalInvocationID.x; j < pc.n; j += 256u)
-        better(bp.v[base + j], uint(bp.v[pc.stride_partials + base + j]), best, idx);
+        better(bp.v[base + j], uint(bp.v[ibase + j]), best, idx);
     block_reduce(best, idx);
     if (gl_LocalInvocationID.x == 0u) bo.v[gl_WorkGroupID.x] = int(idx);
 }

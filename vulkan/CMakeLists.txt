@@ -1236,6 +1236,11 @@ target_include_directories(ik2_route2_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 $
 target_link_libraries(ik2_route2_vk_parity PRIVATE strata_vk_kernel_ik2_route2 strata_vk_kernel_ik2_route strata_vk_runtime strata_vk_compat)
 add_test(NAME ik2_route2_vk_parity COMMAND ik2_route2_vk_parity)
 
+add_executable(ik2_argmax_rows_vk_parity src/tests/ik2_argmax_rows_vk_parity.cpp)
+target_include_directories(ik2_argmax_rows_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(ik2_argmax_rows_vk_parity PRIVATE strata_vk_kernel_ik2_argmax strata_vk_runtime strata_vk_compat)
+add_test(NAME ik2_argmax_rows_vk_parity COMMAND ik2_argmax_rows_vk_parity)
+
 add_executable(ik2_rope_rmsmix_vk_parity src/tests/ik2_rope_rmsmix_vk_parity.cpp)
 target_include_directories(ik2_rope_rmsmix_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(ik2_rope_rmsmix_vk_parity PRIVATE strata_vk_kernel_ik2_rope_neox strata_vk_kernel_ik2_rms_multi strata_vk_kernel_ik2_mix_rms strata_vk_kernel_ik2_rms strata_vk_runtime strata_vk_compat)

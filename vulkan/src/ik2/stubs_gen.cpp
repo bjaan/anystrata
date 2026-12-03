@@ -14,7 +14,6 @@
 namespace strata::vk_engine { void missing(const char* name); }
 
 namespace ik2::k { void argmax_gemv_f16(const uint16_t * W, int ld, const float * x, const float * base, const uint16_t * bias_f16, int R, int n, int * out, cudaStream_t s) { strata::vk_engine::missing("ik2::k::argmax_gemv_f16"); } }
-namespace ik2::k { void argmax_rows(const float * x, int ld, int n_rows, int n_cols, int * out, cudaStream_t s) { strata::vk_engine::missing("ik2::k::argmax_rows"); } }
 namespace ik2::k { void attn_block_f16(const uint16_t * q16, const float * r, int r_ld, const float * sink, const uint16_t * kc, const uint16_t * vc, int kv_cap, int H, int Hkv, const int * pos, int T, int n_split, float qk_scale, const float * proj, int d_rel, int extent, int window, float * scratch, float * out, const float * gate, int gate_ld, uint16_t * out16, cudaStream_t s) { strata::vk_engine::missing("ik2::k::attn_block_f16"); } }
 namespace ik2::k { void attn_block_fp8(const uint16_t * q16, const float * r, int r_ld, const float * sink, const uint8_t * kc, const uint8_t * vc, int kv_cap, int H, int Hkv, const int * pos, int T, int n_split, float qk_scale, float v_inv_scale, const float * proj, int d_rel, int extent, int window, float * scratch, float * out, const float * gate, int gate_ld, uint16_t * out16, cudaStream_t s) { strata::vk_engine::missing("ik2::k::attn_block_fp8"); } }
 namespace ik2::k { size_t attn_block_scratch(int H, int T, int n_split) { strata::vk_engine::missing("ik2::k::attn_block_scratch"); throw std::runtime_error{"unreachable"}; } }
