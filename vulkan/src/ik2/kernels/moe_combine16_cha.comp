@@ -1,0 +1,51 @@
+// ik2_moe_combine16_cha.comp — two small model-path kernels in one module:
+//   moe_combine_kernel (ik2_kernels.cu:1754, launcher :5346): the f16-y arm of the combine —
+//     out[t*C+c] = (add ? out + : ) sum_k wt[t*K+k] * h2f(y[inv[t*K+k]*C + c]);
+//   conv_hist_after_kernel (:3898, launcher :5465): hist[j][c] = row (T+j) of [old; x] —
+//     the drafter's rollback follow-up (3 rows of C; one column a thread).
+// Both are the CUDA scalar fold transcribed exactly (left-to-right k loop, precise adds).
+// h2f: ik2_fp.glslh's exact widen. Dual-view bindings (the row_moves law): the same arena
+// offset bound as the f16 pair stream (shape 0) and as f32 rows (shape 1); each shape
+// reads only its view.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer SRC16 { uint  v[]; } bs16;   // shape 0: y (f16) / shape 1: old (f32 view)
+layout(std430, binding = 1) readonly buffer SRCF  { float v[]; } bsf;    // shape 1: old (same offset as binding 0)
+layout(std430, binding = 2) readonly buffer X32   { float v[]; } bx32;   // shape 1: x / shape 0: wt (f32)
+layout(std430, binding = 3) readonly buffer INV  { int   v[]; } bi;      // shape 0: inv / shape 1: dummy
+layout(std430, binding = 4)           buffer OUT { float v[]; } bo;      // shape 0: out (add arm reads it) / shape 1: hist
+
+layout(push_constant) uniform PC { uint TC, K, C, shape; uint T; } pc;
+
+#include "ik2_fp.glslh"
+
+void main() {
+    if (pc.shape == 0u) {          // moe_combine (f16 y): one element a thread over T*C
+        const uint i = gl_GlobalInvocationID.x;
+        if (i >= pc.TC) return;
+        const uint t = i / pc.C, c = i - t * pc.C;
+        float a = 0.0;
+        for (uint k = 0u; k < pc.K; ++k) {
+            const uint row = uint(max(bi.v[t * pc.K + k], 0));
+            const uint e = row * pc.C + c;
+            precise float p = bx32.v[t * pc.K + k] * ik2_half_bits_to_f(ik2_u16_at(bs16.v[e >> 1u], e));
+            a += p;
+        }
+        if (pc.T != 0u) { precise float o = bo.v[i] + a; bo.v[i] = o; }   // add arm (pc.T repurposed: nonzero = add)
+        else bo.v[i] = a;
+        return;
+    }
+    // shape 1: conv_hist_after — one column a thread over C
+    const uint c = gl_GlobalInvocationID.x;
+    if (c >= pc.C) return;
+    float v0, v1, v2;
+    {
+        const uint r = pc.T;   // rows T, T+1, T+2 of [old(3 rows); x(T rows)]
+        v0 = r < 3u ? bsf.v[r * pc.C + c] : bx32.v[(r - 3u) * pc.C + c];
+        v1 = r + 1u < 3u ? bsf.v[(r + 1u) * pc.C + c] : bx32.v[(r + 1u - 3u) * pc.C + c];
+        v2 = r + 2u < 3u ? bsf.v[(r + 2u) * pc.C + c] : bx32.v[(r + 2u - 3u) * pc.C + c];
+    }
+    bo.v[c] = v0; bo.v[pc.C + c] = v1; bo.v[2u * pc.C + c] = v2;
+}
