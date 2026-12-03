@@ -1,0 +1,74 @@
+// ik2_unpack_kv_fp8.comp — unpack_kv_fp8_to_f16_vec4_kernel of src/ik2/ik2_kernels.cu:3658
+// behind ik2::k::unpack_kv_fp8_to_f16 (launcher :6042: the vec4 arm when KD % 4 == 0 — the
+// engine's KD always is; the scalar strided arm stays refused by name). A thread a d4 over
+// KD/4, rows j strided by gridDim.y: the slot's four e4m3 bytes -> four f32 (e4m3 -> f16
+// bits -> exact widen, CUDA's e4m3fn_to_f32 = half_bits_to_float(e4m3fn_to_f16) non-890
+// arm — the recipe below, ik2_kernels.cu:97's kSub branch table) -> * scale -> f2h packed
+// two a word (the ik2_fp.glslh RNE encoder; f2_to_u32 = __float22half2_rn, both halves RNE).
+// The ring slot: (k0 + j) % kv_cap when kv_cap > 0 (CUDA's shape). k_out16 / v_out16 can be
+// null (the flags): the launcher binds a 4-byte dummy then.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer KC  { uint  v[]; } bkc;   // the e4m3 bytes (words)
+layout(std430, binding = 1) readonly buffer VC  { uint  v[]; } bvc;
+layout(std430, binding = 2)           buffer K16 { uint  v[]; } bk16; // f16 pairs
+layout(std430, binding = 3)           buffer V16 { uint  v[]; } bv16;
+
+layout(push_constant) uniform PC {
+    uint kd4, nk, kv_cap, k0;
+    float k_inv, v_inv;
+    uint has_k, has_v;
+} pc;
+
+#include "ik2_fp.glslh"
+
+// e4m3 byte -> f16 bits (CUDA e4m3fn_to_f16's non-890 arm, :97: the sm86 builds the
+// validation ran; the >= 890 hardware arm differs only in NaN payloads — a cache has none,
+// f32_to_e4m3fn saturates). The subnormal table kSub inlined as the same select chain.
+uint e4m3_to_f16(uint q) {
+    const uint sign = (q & 0x80u) << 8u;
+    const uint mag = q & 0x7Fu;
+    if (mag == 0x7Fu) return sign | 0x7FFFu;
+    if (mag < 8u) {
+        // kSub[mag]: 0x0000,0x1800,0x1C00,0x1E00,0x2000,0x2100,0x2200,0x2300
+        const uint t = mag == 0u ? 0x0000u : mag == 1u ? 0x1800u : mag == 2u ? 0x1C00u
+                   : mag == 3u ? 0x1E00u : mag == 4u ? 0x2000u : mag == 5u ? 0x2100u
+                   : mag == 6u ? 0x2200u : 0x2300u;
+        return sign | t;
+    }
+    return sign | ((mag << 7u) + 0x2000u);
+}
+
+float e4m3_to_f32(uint q) { return ik2_half_bits_to_f(e4m3_to_f16(q)); }   // exact widen
+
+void main() {
+    const uint d4 = gl_GlobalInvocationID.x;
+    if (d4 >= pc.kd4) return;
+    for (uint j = gl_WorkGroupID.y; j < pc.nk; j += gl_NumWorkGroups.y) {
+        const uint slot = pc.kv_cap > 0u ? (pc.k0 + j) % pc.kv_cap : pc.k0 + j;
+        const uint srcw = (slot * pc.kd4) + d4;                       // the slot's 4 bytes as a word
+        const uint dstw = (j * (pc.kd4 * 2u)) + d4 * 2u;              // 4 f16 = words dstw, dstw+1
+        if (pc.has_k != 0u) {
+            const uint w = bkc.v[srcw];
+            const float s = pc.k_inv;
+            const float a0 = e4m3_to_f32(w & 0xFFu) * s;
+            const float a1 = e4m3_to_f32((w >> 8u) & 0xFFu) * s;
+            const float a2 = e4m3_to_f32((w >> 16u) & 0xFFu) * s;
+            const float a3 = e4m3_to_f32(w >> 24u) * s;
+            bk16.v[dstw] = ik2_f16_rn_bits(a0) | (ik2_f16_rn_bits(a1) << 16u);
+            bk16.v[dstw + 1u] = ik2_f16_rn_bits(a2) | (ik2_f16_rn_bits(a3) << 16u);
+        }
+        if (pc.has_v != 0u) {
+            const uint w = bvc.v[srcw];
+            const float s = pc.v_inv;
+            const float a0 = e4m3_to_f32(w & 0xFFu) * s;
+            const float a1 = e4m3_to_f32((w >> 8u) & 0xFFu) * s;
+            const float a2 = e4m3_to_f32((w >> 16u) & 0xFFu) * s;
+            const float a3 = e4m3_to_f32(w >> 24u) * s;
+            bv16.v[dstw] = ik2_f16_rn_bits(a0) | (ik2_f16_rn_bits(a1) << 16u);
+            bv16.v[dstw + 1u] = ik2_f16_rn_bits(a2) | (ik2_f16_rn_bits(a3) << 16u);
+        }
+    }
+}

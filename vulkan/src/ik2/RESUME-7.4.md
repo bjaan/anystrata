@@ -62,36 +62,65 @@ the uint2 word-pair stride bug it caught is recorded in that commit).
   + vk_blas changed).
 
 ## State at session end 3 (2026-12-03)
-- ctest 37/37 green (33 -> 37: five new ik2 parity entries); 45 kernels ported
-  parity-green (30 + batch-1's eight + moe_combine/conv_hist_after + the route trio +
-  argmax_rows + cand_topk); roster 48 contract traps + 6 internal.
+- ctest 41/41 green (33 -> 41: eight new ik2 parity entries); 54 kernels ported
+  parity-green; roster 37 contract traps + 6 internal. Batch 1 (8) + moe_combine/
+  conv_hist_after + attn_res_jobs_block + the route trio + argmax_rows + cand_topk +
+  the rnn pair + moe_combine_conv + attn_decode_f16_at + the mv family (mv_f16,
+  mv_q8p/_conv, decode_q8p_f16, mv_f16_rows, f16_limbs_rows) all landed.
+- THE LOOP BUG: ALL THREE RANKED SUSPECTS MEASURED CLEAN (the instrumented 399-token
+  teacher-force on the old-layout file, IK2_DUMP_MSG=2; dumps in
+  /home/bert/.hermes/cache/scratch/ik2-dump-a):
+    (a) bank wiring: "DUMP_MSG pass 1: restore OK, 1 bank rows OK" + pass 2 — every
+        lp_pre/lp_bank row byte-equal its source at both boundaries.
+    (b) bank content / fold: ik2_msg_score.py + ik2_msg_diag.py — every message row of
+        every core layer of both passes equals the double attn_res fold of the bank
+        rows against the GGUF's own lp_query assembly: the least-squares fit per token
+        reproduces the engine's row to 5e-7 residual and the fitted weights match the
+        reference p*r to 2e-7. (The 5e-3..6e-2 "drift" in the raw score is the double-
+        vs-f32 softmax cancellation floor at |want| ~ 1e2 rows — the fit says the fold
+        is right, the metric was.)
+    (c) streaming tier: cache-gb 6 (1252 hits/3278 misses) vs cache-gb 20 (1992/2538,
+        different schedules) -> BIT-IDENTICAL logprobs, maxdiff 0.0 over 400M floats.
+    gate mixing: IK2_LOOP_FUSED=1 (the fused loop_gates kernel at T=399, skipping the
+        chunk path's cublasSgemm seam) -> PPL 15394.9 vs 15672.3: the two
+        implementations agree to ~2% (fold order), the seam is not the bug either.
+  => the loop's ENGINE-SIDE plumbing is proven faithful end to end. What remains is
+  CONTENT shared with the base forward: the 24-visit run scored PPL 299 (sane shallow
+  model) while the 48-visit run scores 15672 — the loop AMPLIFIES a base-path error
+  that the old "visits 0-17 bit-identical" note never actually exonerated (both dumps
+  were THIS engine; no CUDA reference dump exists on this box, and ref/inkling2.py is
+  not in the tree — only ref/load.py). The prior session's localization to visit 18
+  was determinism, not truth.
+- NEXT PROBES (ranked): (1) the --chunk 1 arm (pure per-token decode path for the whole
+  prompt) died on a REAL named demand: "conv4: C % 4 and x alignment are the vec-free
+  contract" — port conv4's scalar lane (ik2_kernels.cu:173-208 has the arm) and re-run:
+  if the T=1-everywhere teacher-force scores ~6.4, the bug is a multi-token (prefill)
+  path difference; if ~15000, the base per-token path is wrong. (2) dump the gated
+  layers' x-side (W.lp_in / W.xq before the gate mix) + score the full
+  gates(x, msg, D, F, G) fold offline, completing the offline chain. (3) the pinned
+  arm for a third tier data point (/tmp swept; the script is in scratch).
 - NEW LAW (wrote itself): migrate_ik2.py re-applies src/ik2/vk-arms.patch after every
   regeneration and FAILS if a hunk does not land — the committed main_vk.cpp carried the
   IK2_NO_LOOP arm unrecorded, and one regeneration silently ate it (the round-trip is now
-  proven byte-exact; add new vk-only arms by extending that patch, never by hand alone).
-- IK2_DUMP_MSG (probe (a), now in the patch): forward() reads back lp_pre/lp_bank at every
-  pass boundary and checks them against their sources (the compat lane's copies are
-  submit-and-wait, so the check sees exactly what the message pass reads); =2 also writes
-  pass<P>.bank<k>.f32 + pass<P>.msg<vis>.f32 to the --dump dir. The offline scorer is
-  /home/bert/.hermes/cache/scratch/ik2_msg_score.py (double attn_res fold of the bank rows
-  against the GGUF's lp_query weights via ref/load.py; the bank rows themselves are the
-  blk.<visit>.out dumps, so the whole chain scores with no CUDA box).
-- THE MEASUREMENT: the instrumented 399-token teacher-force on the old-layout file was
-  IN FLIGHT at session end (leg.sh waiting at the engine gate: the desktop holds ~6 GB;
-  /home/bert/.hermes/cache/scratch/ik2-dump-a/run.log). First actions in the next session:
-    1. grep DUMP_MSG /home/bert/.hermes/cache/scratch/ik2-dump-a/run.log
-       ("restore OK, N bank rows OK" x2 = the D2D wiring is NOT the bug -> probe (b)/(c);
-        a MISMATCH line localizes it to one row/element).
-    2. python3 /home/bert/.hermes/cache/scratch/ik2_ppl.py <dump-dir>  (PPL ~6.43 = true)
-    3. python3 /home/bert/.hermes/cache/scratch/ik2_msg_score.py <dump-dir>  (the fold).
+  proven byte-exact with all three arms: IK2_NO_LOOP, IK2_DUMP_MSG, IK2_LOOP_FUSED; add
+  new vk-only arms by extending that patch, never by hand alone).
+- IK2_DUMP_MSG (probe (a)): forward() reads back lp_pre/lp_bank at every pass boundary
+  and checks them against their sources (the compat lane's copies are submit-and-wait,
+  so the check sees exactly what the message pass reads); =2 also writes
+  pass<P>.bank<k>.f32 + pass<P>.msg<vis>.f32 to the --dump dir.
 - rope_neox law learned (measured): the head_norm_rope f32 Cody-Waite does NOT reach
   Inkling positions (q*2pi stops being exact past ~700 turns; pos goes to 1e6) — the
   reduction runs in double on RADV (exact f64 ops; worst 0.47 of the 1e-6+1e-5|x| band).
 - Serve with IK2_FLASH=0 needs NO new kernel: the non-flash prefill branch is
   to_f16 + attn_probs(_bias)_f16 (ported) + the cublas seam (CPU fallback green) — the
   resume's serve line plus IK2_FLASH=0 should take a chat request end to end (verify).
+  NOTE: the DEFAULT flash prefill still halts at attn_flash_f16 (the mma family: the
+  flash kernel is CUDA tensor-core specific; the ordered-FP32 fallback is the port plan).
 - argmax_rows arm-2/1 partials layout: values [0,groups), indices [groups,2*groups)
-  (CUDA's twin globals); argmax_sum's 1-row read unchanged (ibase = stride*groups_wg + base).
+  (CUDA's twin globals); argmax_sum's 1-row read unchanged (ibase = stride*groups + base).
+- Arena law learned (test-side): the arena packs regions back-to-back with NO alignment
+  bump for small ones — parity tests must allocate full-size spans (a 4-byte filler
+  shifted the next region off-16 and tripped conv4's vec-arm contract).
 - Files on disk unchanged; Option C stays dead (IQ3_XXS-old experts mix undecodable types).
 
 ## Next legs, in order
