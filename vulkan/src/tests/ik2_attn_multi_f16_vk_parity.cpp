@@ -216,6 +216,58 @@ int main() {
                     worst_ratio, worst_what, worst_at, worst_ratio < 1 ? "PASS" : "FAIL");
         if (worst_ratio >= 1) return 1;
     }
+    // 4. attn_decode_f16_at: the device-read position resolved host-side by the launcher —
+    // the CUDA tree runs split+combine here while attn_decode_f16 shortcuts at P==1, so the
+    // law to pin is the VALUES (the double reference), and equality with the decode arm
+    // where the P matches. P fixed = 3 (the engine's per-layer split count shape).
+    {
+        const int qp = 1800;   // linear cache: the keys 0..qp all visible (window 2048)
+        const int P = 3;
+        std::vector<int> hpos = {qp};
+        const uint64_t dpos = a.alloc(4);
+        vk::copy_h2d((void*)(uintptr_t) dpos, hpos.data(), 4, nullptr);
+        ik2::k::attn_decode_f16_at((const float*) strata_vk_compat::wrap((vk::DevicePtr) dq),
+                                   (const float*) strata_vk_compat::wrap((vk::DevicePtr) dr),
+                                   (const float*) strata_vk_compat::wrap((vk::DevicePtr) dsk),
+                                   (const uint16_t*) strata_vk_compat::wrap((vk::DevicePtr) dkl),
+                                   (const uint16_t*) strata_vk_compat::wrap((vk::DevicePtr) dvl),
+                                   0, H, KV, (const int*) strata_vk_compat::wrap((vk::DevicePtr) dpos), P, qk_scale,
+                                   (const float*) strata_vk_compat::wrap((vk::DevicePtr) dpr),
+                                   d_rel, extent, window,
+                                   (float*) strata_vk_compat::wrap((vk::DevicePtr) dscratch),
+                                   (float*) strata_vk_compat::wrap((vk::DevicePtr) dout), nullptr);
+        auto got = grab((size_t) H * D);
+        auto want = ref_out(0, 1, false, qp);
+        for (size_t i = 0; i < want.size(); ++i) check("decode-at", i, got[i], want[i], 2e-4, 1e-6);
+        std::printf("attn_decode_f16_at linear pos=%d P=%d: worst %.3f of bound (%s[%zu]) %s\n",
+                    qp, P, worst_ratio, worst_what, worst_at, worst_ratio < 1 ? "PASS" : "FAIL");
+        if (worst_ratio >= 1) return 1;
+        // the same shape through the plain decode arm: bit-identical (the same fold, the P
+        // the launcher derives from nk matches at nk=1801 -> P=29; use that P for the _at run
+        // to compare exactly)
+        {
+            const int nk = qp + 1, Pa = std::min(128, std::max(1, (nk + 63) / 64));
+            vk::copy_h2d((void*)(uintptr_t) dpos, hpos.data(), 4, nullptr);
+            ik2::k::attn_decode_f16_at((const float*) strata_vk_compat::wrap((vk::DevicePtr) dq),
+                                       (const float*) strata_vk_compat::wrap((vk::DevicePtr) dr),
+                                       (const float*) strata_vk_compat::wrap((vk::DevicePtr) dsk),
+                                       (const uint16_t*) strata_vk_compat::wrap((vk::DevicePtr) dkl),
+                                       (const uint16_t*) strata_vk_compat::wrap((vk::DevicePtr) dvl),
+                                       0, H, KV, (const int*) strata_vk_compat::wrap((vk::DevicePtr) dpos), Pa,
+                                       qk_scale, (const float*) strata_vk_compat::wrap((vk::DevicePtr) dpr),
+                                       d_rel, extent, window,
+                                       (float*) strata_vk_compat::wrap((vk::DevicePtr) dscratch),
+                                       (float*) strata_vk_compat::wrap((vk::DevicePtr) dout), nullptr);
+            auto got2 = grab((size_t) H * D);
+            call_decode(0, nk, qp, false);
+            auto got3 = grab((size_t) H * D);
+            long long diff = 0;
+            for (size_t i = 0; i < got2.size(); ++i) if (std::memcmp(&got2[i], &got3[i], 4) != 0) ++diff;
+            std::printf("attn_decode_f16_at(P=%d, derived) == attn_decode_f16: bit-identical %s (%lld diffs)\n",
+                        Pa, diff ? "FAIL" : "PASS", diff);
+            if (diff) return 1;
+        }
+    }
     std::printf("ik2_attn_multi_f16_vk_parity PASS\n");
     return 0;
 }
