@@ -1,0 +1,77 @@
+// ik2_rnn.comp — the drafter's two RNN kernels in one module:
+//   rnn_inputs_kernel (ik2_kernels.cu:4044): out[i] = f2bf_rn(v) over the row
+//     [state(R) | bf16(emb[prev*R .. +R]) | hidden(C) | f(C)] — one element a thread,
+//     elementwise (CUDA reads *prev: one int; the launcher binds prev's 4 bytes).
+//   rnn_gates_kernel (:4055): i < R: gr = proj[i]+bias[i], cr = proj[R+i]+bias[R+i],
+//     orw = proj[2R+i]+bias[2R+i]; gate = 1.0f/(1.0f+expf(-gr)) (the divide, correctly
+//     rounded through f64 — the head_norm_rope divide law);
+//     state[i] = gate*state[i] + (1.0f-gate)*tanhf(cr) — CUDA's nvcc contracts ONE product
+//     into the add (an FMA); the same shape here lowers the same way (the poly
+//     contraction law), stated with an explicit fma(); latent[i] = tanhf(orw).
+// f2bf_rn: CUDA's own bit recipe (:3909, transcribed exactly). bf2f: the exact widen
+// (bits << 16). The bf16 pairs pack two elements a word (the packed-word law: one writer
+// per word — W = 2R+2C is even; the launcher refuses an odd R+C by name).
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0)           buffer STATE { float v[]; } bst;   // inputs: state (read) / gates: state (in place)
+layout(std430, binding = 1)  readonly buffer EMB  { uint  v[]; } bemb;   // f16/bf16 pairs (inputs)
+layout(std430, binding = 2)  readonly buffer PREV { int   v[]; } bprev;  // inputs: the row index
+layout(std430, binding = 3)  readonly buffer HID  { float v[]; } bhid;   // inputs: hidden (dummy: gates)
+layout(std430, binding = 4)  readonly buffer F    { float v[]; } bf;     // inputs: f / gates: bias
+layout(std430, binding = 5)           buffer OUT  { uint  v[]; } bo;     // inputs: the packed bf16 row
+layout(std430, binding = 6)  readonly buffer PROJ { float v[]; } bproj;  // gates: proj [3R] (dummy: inputs)
+layout(std430, binding = 7)           buffer LAT  { float v[]; } blat;   // gates: latent
+
+layout(push_constant) uniform PC { uint shape; uint R; uint C; } pc;
+
+#include "ik2_fp.glslh"
+
+uint bf16_rn_bits(float f) {
+    const uint u = floatBitsToUint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
+    const uint biased = u + 0x7FFFu + ((u >> 16u) & 1u);
+    return (biased >> 16u) & 0xFFFFu;
+}
+
+float in_at(uint t);   // (GLSL: declaration before use; the body follows main)
+
+void main() {
+    const uint t = gl_GlobalInvocationID.x;
+    if (pc.shape == 0u) {   // rnn_inputs — TWO elements a thread (the packed-word law: one
+                           // writer per output word; W = 2R+2C is even)
+        const uint W = 2u * pc.R + 2u * pc.C;
+        const uint i0 = t * 2u;
+        if (i0 >= W) return;
+        const uint b0 = bf16_rn_bits(in_at(i0));
+        uint word = b0;
+        if (i0 + 1u < W) word |= bf16_rn_bits(in_at(i0 + 1u)) << 16u;
+        bo.v[i0 >> 1u] = word;
+        return;
+    }
+    // shape 1: rnn_gates (state read AND written: CUDA's kernel is one block of R threads,
+    // every thread its own i: no cross-thread hazard — mirrored one thread an element)
+    if (t >= pc.R) return;
+    const float gr = bproj.v[t] + bf.v[t];
+    const float cr = bproj.v[pc.R + t] + bf.v[pc.R + t];
+    const float orw = bproj.v[2u * pc.R + t] + bf.v[2u * pc.R + t];
+    precise float e = 1.0 + exp(-gr);
+    const float gate = float(1.0 / double(e));
+    const float old = bst.v[t];
+    precise float one_minus = 1.0 - gate;
+    // CUDA: gate*state[i] + (1-gate)*tanhf(cr) — nvcc contracts the second product into
+    // the add; the same shape lowers the same way (the poly contraction law).
+    bst.v[t] = fma(one_minus, tanh(cr), gate * old);
+    blat.v[t] = tanh(orw);
+}
+
+float in_at(uint t) {   // rnn_inputs element t: the row [state | emb[prev] | hidden | f]
+    if (t < pc.R) return bst.v[t];
+    if (t < 2u * pc.R) {
+        const uint idx = uint(bprev.v[0]) * pc.R + (t - pc.R);
+        return uintBitsToFloat(ik2_u16_at(bemb.v[idx >> 1u], idx) << 16u);   // CUDA bf2f
+    }
+    if (t < 2u * pc.R + pc.C) return bhid.v[t - 2u * pc.R];
+    return bf.v[t - 2u * pc.R - pc.C];
+}
