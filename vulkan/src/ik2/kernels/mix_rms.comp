@@ -1,0 +1,58 @@
+// ik2_mix_rms.comp — ik2::k::mix_rms (src/ik2/ik2_kernels.cu:3922, launcher :5474:
+// dim3(rows) x kBlk=256):
+//   per row: m[c] = sum_t alpha[t] * x[t*tap_stride + row*C + c]  (written to out, then
+//   squared into the SAME thread's accumulator a), then r = rsqrtf(bsum(a)/C + eps),
+//   out[c] *= r * w[c].
+// The CUDA kernel is SCALAR strided (c = tid; c < C; c += 256) — the per-thread fold
+// sequence is part of the contract, so this .comp mirrors it exactly (no vec4 packing:
+// thread t accumulates m(t)^2 + m(t+256)^2 + ..., the same adds CUDA performs). The mix
+// loop runs t = 0..n_tap-1 in order from 0.0f, and the second pass's "*= r * w[c]"
+// evaluates r * w[c] first, then multiplies out — transcribed with the same parentheses.
+// rsqrtf: CUDA's fast intrinsic vs RADV inverseSqrt — the 1.0/sqrt(m) precedent from
+// rms.comp (correctly rounded, inside the CUDA test's 2e-5 band; the tree ORDER is the
+// contract). n_tap <= 8 on every call site (the drafter's taps); the launcher refuses
+// more by name.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer X     { float v[]; } bx;   // [n_tap][rows][C] by tap_stride
+layout(std430, binding = 1) readonly buffer ALPHA { float v[]; } bal;
+layout(std430, binding = 2) readonly buffer W     { float v[]; } bw;
+layout(std430, binding = 3)           buffer OUT   { float v[]; } bo;
+
+layout(push_constant) uniform PC { uint C; uint rows; uint n_tap; uint tap_stride; float eps; } pc;
+
+shared float sh[256];
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.x;
+    const uint C = pc.C, base = row * C;
+
+    float a = 0.0;
+    for (uint c = t; c < C; c += 256u) {
+        float m = 0.0;
+        for (uint tt = 0u; tt < pc.n_tap; ++tt)
+            m = fma(bal.v[tt], bx.v[tt * pc.tap_stride + base + c], m);
+            // CUDA: m += alpha[t] * x[...] — nvcc contracts to an FMA (the poly law: glslc -O
+            // contracts the same shape; an explicit OpExtInst Fma lowers identically,
+            // PORT-NOTES). fma() states the contraction instead of hoping for it.
+        bo.v[base + c] = m;
+        a = fma(m, m, a);   // CUDA: a += m * m (fused)
+    }
+    sh[t] = a;
+    barrier();
+    for (uint o = 128u; o > 0u; o >>= 1u) {
+        if (t < o) { precise float s = sh[t] + sh[t + o]; sh[t] = s; }
+        barrier();
+    }
+    const float total = sh[0];
+    barrier();
+    precise float mm = total / float(C) + pc.eps;
+    const float r = 1.0 / sqrt(mm);
+    for (uint c = t; c < C; c += 256u) {
+        precise float rw = r * bw.v[c];
+        bo.v[base + c] = bo.v[base + c] * rw;
+    }
+}

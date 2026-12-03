@@ -1,0 +1,100 @@
+// ik2_elem5.comp — five elementwise kernels in one module (the loop_dots/apply/mix_blend
+// shape: one .comp, one launcher TU, five entry points):
+//   add_kernel          (ik2_kernels.cu:1802)  y[i] = a[i] + b[i]
+//   to_bf16_kernel      (:3917)                y[i] = f2bf_rn(x[i])
+//   to_f16_limbs_kernel (:1811)                hi = f2h(x[i]); y[i] = hi, y[n+i] = f2h(x[i]-h2f(hi))
+//   gather_f16_kernel   (:1738)                y[i] = f2h(x[idx[i/C]*C + i%C])
+//   silu_mul_bf16_kernel(:4034)                out[t*F+f] = f2bf_rn(g/(1+expf(-g)) * u), gu rows [g|u]
+// All CUDA launches are grid(ceil(n,256)) x 256, one element per thread; here the SAME
+// per-thread work, packed two elements a thread, one output word each (the packed-word law:
+// one writer per word; every n on the engine's paths is even — the launcher refuses an odd
+// one by name). f16 encode: ik2_fp.glslh's f16_rn_bits (CUDA __float2half_rn; packHalf2x16
+// truncates on RADV). f2bf_rn is CUDA's own bit recipe (:3909, transcribed exactly: NaN ->
+// 0x7fc0, round via u += 0x7fff + lsb, then >>16). The silu fold keeps CUDA's op sequence
+// (g * (1/(1+expf(-g))) * u, left to right); the reciprocal goes through f64 (the
+// head_norm_rope divide law: RADV lowers f32 / to a v_frcr approximation; the f64 path is
+// exact and rounds once — CUDA's correctly-rounded divide).
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer A_F32 { float v[]; } ba;    // add: a / x / gu
+layout(std430, binding = 1) readonly buffer B_F32 { float v[]; } bb;    // add: b (dummy otherwise)
+layout(std430, binding = 2) readonly buffer IDX   { int   v[]; } bidx;  // gather: idx (dummy otherwise)
+layout(std430, binding = 3)           buffer Y_F32 { float v[]; } by;   // add: y (dummy otherwise)
+layout(std430, binding = 4)           buffer Y_16  { uint  v[]; } bo;    // packed u16 pairs: the hi stream
+layout(std430, binding = 5)           buffer Y2_16 { uint  v[]; } bo2;   // limbs' lo stream (bound to bo otherwise)
+
+layout(push_constant) uniform PC { uint shape; uint n; uint C; uint F; } pc;
+
+#include "ik2_fp.glslh"
+
+// CUDA f2bf_rn (ik2_kernels.cu:3909) exactly: NaN check, then round-to-nearest-even by the
+// 0x7fff + lsb bias and the >>16 truncation.
+uint bf16_rn_bits(float f) {
+    const uint u = floatBitsToUint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
+    const uint biased = u + 0x7FFFu + ((u >> 16u) & 1u);
+    return (biased >> 16u) & 0xFFFFu;
+}
+
+// one silu_mul element's bf16 bits: f2bf_rn((g * 1/(1+expf(-g))) * u), CUDA's fold order
+uint silu_at(uint i, uint F) {
+    const uint t = i / F, f = i - t * F;
+    const float g = ba.v[t * 2u * F + f];
+    const float u = ba.v[t * 2u * F + F + f];
+    precise float e = 1.0 + exp(-g);
+    // CUDA: g / e — an IEEE-correctly-rounded divide. RADV lowers f32 / to the v_frcr
+    // approximation (the head_norm_rope divide law); through f64 and one rounding it is
+    // exactly CUDA's result.
+    precise float prod = float(double(g) / double(e));
+    return bf16_rn_bits(prod * u);
+}
+
+void main() {
+    const uint i0 = gl_GlobalInvocationID.x * 2u;   // two elements a thread, one packed word
+    if (i0 >= pc.n) return;
+    const bool pair = (i0 + 1u < pc.n);
+    if (pc.shape == 0u) {                           // add: y[i] = a[i] + b[i]
+        by.v[i0] = ba.v[i0] + bb.v[i0];
+        if (pair) by.v[i0 + 1u] = ba.v[i0 + 1u] + bb.v[i0 + 1u];
+        return;
+    }
+    if (pc.shape == 1u) {                           // to_bf16
+        uint word = bf16_rn_bits(ba.v[i0]);
+        if (pair) word |= bf16_rn_bits(ba.v[i0 + 1u]) << 16u;
+        bo.v[i0 >> 1u] = word;
+        return;
+    }
+    if (pc.shape == 2u) {                           // to_f16_limbs (n even: launcher-checked)
+        const uint n = pc.n;
+        const float x0 = ba.v[i0];
+        const uint h0 = ik2_f16_rn_bits(x0);
+        const uint l0 = ik2_f16_rn_bits(x0 - ik2_half_bits_to_f(h0));
+        uint wh = h0, wl = l0;
+        if (pair) {
+            const float x1 = ba.v[i0 + 1u];
+            const uint h1 = ik2_f16_rn_bits(x1);
+            wh |= h1 << 16u;
+            wl |= ik2_f16_rn_bits(x1 - ik2_half_bits_to_f(h1)) << 16u;
+        }
+        bo.v[i0 >> 1u] = wh;
+        bo2.v[i0 >> 1u] = wl;   // bo2 binds at y + n*2 bytes: element n+i0 is ITS word i0/2
+        return;
+    }
+    if (pc.shape == 3u) {                           // gather_f16
+        const uint C = pc.C;
+        const uint r0 = i0 / C, c0 = i0 - r0 * C;
+        uint word = ik2_f16_rn_bits(ba.v[uint(bidx.v[r0]) * C + c0]);
+        if (pair) {
+            const uint r1 = (i0 + 1u) / C, c1 = (i0 + 1u) - r1 * C;
+            word |= ik2_f16_rn_bits(ba.v[uint(bidx.v[r1]) * C + c1]) << 16u;
+        }
+        bo.v[i0 >> 1u] = word;
+        return;
+    }
+    // shape 4: silu_mul_bf16 (n = T*F, even: F is a multiple of 128)
+    uint word = silu_at(i0, pc.F);
+    if (pair) word |= silu_at(i0 + 1u, pc.F) << 16u;
+    bo.v[i0 >> 1u] = word;
+}

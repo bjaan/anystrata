@@ -1108,9 +1108,19 @@ strata_vk_kernel(ik2_loop_mix_blend SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/ik2/
 add_dependencies(strata_vk_kernel_ik2_loop_dots ik2_loop_apply.spv_h ik2_loop_mix_blend.spv_h)
 add_dependencies(strata_vk_kernel_ik2_loop_apply ik2_loop_dots.spv_h ik2_loop_mix_blend.spv_h)
 add_dependencies(strata_vk_kernel_ik2_loop_mix_blend ik2_loop_dots.spv_h ik2_loop_apply.spv_h)
+# batch 1 (RESUME-7.4): the five elementwise kernels share one .comp + one launcher TU
+strata_vk_kernel(ik2_elem5 SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/ik2/kernels COMP elem5.comp
+                 LAUNCHER src/ik2/kernels/elem5_vk.cpp)
+# rms_multi: its own launcher TU against the SAME rms.spv (the CUDA test's bit-exact-to-rms law)
+strata_vk_kernel(ik2_rms_multi SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/ik2/kernels COMP rms.comp
+                 LAUNCHER src/ik2/kernels/rms_multi_vk.cpp)
+strata_vk_kernel(ik2_rope_neox SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/ik2/kernels COMP rope_neox.comp
+                 LAUNCHER src/ik2/kernels/rope_neox_vk.cpp)
+strata_vk_kernel(ik2_mix_rms SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/ik2/kernels COMP mix_rms.comp
+                 LAUNCHER src/ik2/kernels/mix_rms_vk.cpp)
 strata_vk_kernel(ik2_rms_f16 SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/ik2/kernels COMP rms.comp
                  LAUNCHER src/ik2/kernels/rms_f16_vk.cpp)
-foreach(_k ik2_to_f16 ik2_decode_f16 ik2_rms ik2_rms_f16 ik2_conv4 ik2_prep_qkv_r_f16 ik2_attn_multi_f16 ik2_gate_mul ik2_attn_res ik2_route ik2_experts_gate_up_swiglu_g ik2_experts_down_g ik2_moe_combine ik2_argmax ik2_experts_gate_up_swiglu ik2_experts_down ik2_attn_probs ik2_row_moves ik2_swiglu_cap ik2_softcap ik2_loop_dots ik2_loop_apply ik2_loop_mix_blend)
+foreach(_k ik2_to_f16 ik2_decode_f16 ik2_rms ik2_rms_f16 ik2_conv4 ik2_prep_qkv_r_f16 ik2_attn_multi_f16 ik2_gate_mul ik2_attn_res ik2_route ik2_experts_gate_up_swiglu_g ik2_experts_down_g ik2_moe_combine ik2_argmax ik2_experts_gate_up_swiglu ik2_experts_down ik2_attn_probs ik2_row_moves ik2_swiglu_cap ik2_softcap ik2_loop_dots ik2_loop_apply ik2_loop_mix_blend ik2_elem5 ik2_rms_multi ik2_rope_neox ik2_mix_rms)
   target_include_directories(strata_vk_kernel_${_k} PUBLIC ${STRATA_ROOT}/src/ik2
     ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/vulkan_compat)   # ik2_kernels.cuh includes <cuda_runtime.h>
 endforeach()
@@ -1205,6 +1215,18 @@ target_link_libraries(ik2_rms_vk_parity PRIVATE strata_vk_kernel_ik2_rms strata_
   strata_vk_ik2_stubs)   # host_decode.o: the block tables (the decode parity precedent)
 add_test(NAME ik2_rms_vk_parity COMMAND ik2_rms_vk_parity)
 
+# batch 1 (RESUME-7.4): the elem5 family + rope/rms_multi/mix_rms
+add_executable(ik2_elem5_vk_parity src/tests/ik2_elem5_vk_parity.cpp)
+target_include_directories(ik2_elem5_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(ik2_elem5_vk_parity PRIVATE -mf16c)   # the SSE2 RNE reference (the rms parity precedent)
+target_link_libraries(ik2_elem5_vk_parity PRIVATE strata_vk_kernel_ik2_elem5 strata_vk_runtime strata_vk_compat)
+add_test(NAME ik2_elem5_vk_parity COMMAND ik2_elem5_vk_parity)
+
+add_executable(ik2_rope_rmsmix_vk_parity src/tests/ik2_rope_rmsmix_vk_parity.cpp)
+target_include_directories(ik2_rope_rmsmix_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(ik2_rope_rmsmix_vk_parity PRIVATE strata_vk_kernel_ik2_rope_neox strata_vk_kernel_ik2_rms_multi strata_vk_kernel_ik2_mix_rms strata_vk_kernel_ik2_rms strata_vk_runtime strata_vk_compat)
+add_test(NAME ik2_rope_rmsmix_vk_parity COMMAND ik2_rope_rmsmix_vk_parity)
+
 add_executable(anystrata-gguf-ik2-vk
   src/ik2/main_vk.cpp
   src/ik2/draft_vk.cpp
@@ -1221,7 +1243,7 @@ if(OpenMP_CXX_FOUND)
 endif()
 target_link_libraries(anystrata-gguf-ik2-vk PRIVATE
   strata_vk_blas                              # the cublas seam: ik2's GemmEx/Sgemm/Sgemv sites
-  strata_vk_kernel_ik2_rms strata_vk_kernel_ik2_rms_f16 strata_vk_kernel_ik2_unpack_segments strata_vk_kernel_ik2_conv4 strata_vk_kernel_ik2_prep_qkv_r_f16 strata_vk_kernel_ik2_attn_multi_f16 strata_vk_kernel_ik2_gate_mul strata_vk_kernel_ik2_attn_res strata_vk_kernel_ik2_route strata_vk_kernel_ik2_experts_gate_up_swiglu_g strata_vk_kernel_ik2_loop_dots strata_vk_kernel_ik2_loop_apply strata_vk_kernel_ik2_loop_mix_blend strata_vk_kernel_ik2_experts_down_g strata_vk_kernel_ik2_moe_combine strata_vk_kernel_ik2_argmax strata_vk_kernel_ik2_experts_gate_up_swiglu strata_vk_kernel_ik2_experts_down strata_vk_kernel_ik2_attn_probs strata_vk_kernel_ik2_row_moves strata_vk_kernel_ik2_swiglu_cap strata_vk_kernel_ik2_softcap strata_vk_kernel_ik2_decode_f16 strata_vk_kernel_ik2_to_f16   # ported kernels: before the stubs, the launcher wins
+  strata_vk_kernel_ik2_rms strata_vk_kernel_ik2_rms_f16 strata_vk_kernel_ik2_unpack_segments strata_vk_kernel_ik2_conv4 strata_vk_kernel_ik2_prep_qkv_r_f16 strata_vk_kernel_ik2_attn_multi_f16 strata_vk_kernel_ik2_gate_mul strata_vk_kernel_ik2_attn_res strata_vk_kernel_ik2_route strata_vk_kernel_ik2_experts_gate_up_swiglu_g strata_vk_kernel_ik2_loop_dots strata_vk_kernel_ik2_loop_apply strata_vk_kernel_ik2_loop_mix_blend strata_vk_kernel_ik2_experts_down_g strata_vk_kernel_ik2_moe_combine strata_vk_kernel_ik2_argmax strata_vk_kernel_ik2_experts_gate_up_swiglu strata_vk_kernel_ik2_experts_down strata_vk_kernel_ik2_attn_probs strata_vk_kernel_ik2_row_moves strata_vk_kernel_ik2_swiglu_cap strata_vk_kernel_ik2_softcap strata_vk_kernel_ik2_decode_f16 strata_vk_kernel_ik2_to_f16 strata_vk_kernel_ik2_elem5 strata_vk_kernel_ik2_rms_multi strata_vk_kernel_ik2_rope_neox strata_vk_kernel_ik2_mix_rms   # ported kernels: before the stubs, the launcher wins
   strata_vk_ik2_stubs                         # the ik2 contract roster (traps by name)
   ${VK_POLY_ENGINE_LIBS}                      # the runtime + core libs the engine reuses
   strata_vk_compat strata_vk_stubs            # global stubs last: the link tail
