@@ -376,6 +376,10 @@ strata_vk_kernel(gr_norm SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels CO
 strata_vk_kernel(gr_mix SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_mix.comp LAUNCHER src/pack/kernels/gr_mix_vk.cpp)
 strata_vk_kernel(gr_broadcast SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_broadcast.comp LAUNCHER src/pack/kernels/gr_broadcast_vk.cpp)
 strata_vk_kernel(gr_write SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_write.comp LAUNCHER src/pack/kernels/gr_write_vk.cpp)
+strata_vk_kernel(gr_norm_rs SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_norm_rs.comp LAUNCHER src/pack/kernels/gr_norm_rs_vk.cpp)
+# Phase 7.1: gr_norm_rs (kernels.cu:127) — gr_norm's sibling: the ROW SCALE only plus the 16-bit image, with
+# NO FP32 normalised copy (gr_mix_r recomputes r*rs*w itself, so T*10240 floats of traffic are saved).  The
+# image's row uses a DIFFERENT stride than R's: token (row/HC) at runtime `ldx`, not N.
 # Phase 7.1: gr_write (kernels.cu:298) — fold the block output into the residual stream, gated per
 # (token, stream).  IN PLACE via an FMA onto the EXISTING value, not an assignment.  THREE divisors:
 # t = i/D, c = (i%D)/N (the STREAM index), d = i%N.  inj_ld is a runtime parameter, not assumed to be D.
@@ -1150,7 +1154,8 @@ set(VK_PACK_PORTED_KERNELS
   strata_vk_kernel_gr_norm
   strata_vk_kernel_gr_mix
   strata_vk_kernel_gr_broadcast
-  strata_vk_kernel_gr_write)
+  strata_vk_kernel_gr_write
+  strata_vk_kernel_gr_norm_rs)
 target_link_libraries(anystrata-pack-vk PRIVATE
   ${VK_PACK_PORTED_KERNELS}
   strata_vk_pack_gemm
@@ -1451,6 +1456,14 @@ add_executable(pack_gr_write_vk_parity src/tests/pack_gr_write_vk_parity.cpp)
 target_include_directories(pack_gr_write_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(pack_gr_write_vk_parity PRIVATE strata_vk_kernel_gr_write strata_vk_runtime strata_vk_compat)
 add_test(NAME pack_gr_write_vk_parity COMMAND pack_gr_write_vk_parity)
+
+# Phase 7.1: gr_norm_rs — the image's row uses a DIFFERENT stride than R's (token row/HC at runtime `ldx`,
+# not N), so both ldx=0->D and an explicit ldx=D are covered.  The test also confirms R comes back UNCHANGED:
+# this variant writes no FP32 output, which is the whole point of it.
+add_executable(pack_gr_norm_rs_vk_parity src/tests/pack_gr_norm_rs_vk_parity.cpp)
+target_include_directories(pack_gr_norm_rs_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(pack_gr_norm_rs_vk_parity PRIVATE strata_vk_kernel_gr_norm_rs strata_vk_runtime strata_vk_compat)
+add_test(NAME pack_gr_norm_rs_vk_parity COMMAND pack_gr_norm_rs_vk_parity)
 
 add_executable(ik2_conv4_vk_parity src/tests/ik2_conv4_vk_parity.cpp)
 target_include_directories(ik2_conv4_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
