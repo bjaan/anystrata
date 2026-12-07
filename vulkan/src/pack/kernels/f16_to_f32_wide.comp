@@ -1,0 +1,69 @@
+// vulkan/src/pack/kernels/f16_to_f32_wide.comp — strata::prefill::f16_to_f32_wide: eight f16 values
+// widened to eight f32, eight at a time.
+//
+// Line-by-line translation of src/prefill/kernels.cu:2678 f16_to_f32_wide_kernel with its launcher at
+// :2706.  Two things distinguish it from the elementwise kernels ported so far:
+//
+//   * NO grid-stride loop.  The CUDA kernel takes ONE index per thread and returns if past the end —
+//     `const int64_t i = blockIdx.x*blockDim.x + threadIdx.x; if (i >= n8) return;` — with the launcher
+//     sizing the grid exactly (blocks_for(n/8)).  Adding a stride here would be harmless for the
+//     result but would not be the launch shape the contract describes.
+//   * The work is VECTORISED: one thread handles EIGHT f16 values, reading a uint4 (16 bytes = eight
+//     halfs) and writing TWO float4s.  CUDA reaches that through __half22float2 on four __half2 pairs;
+//     GLSL has no half2 vector type in a storage buffer, so the widening is spelled per element below
+//     and the uint4 read is done as four uint loads.  The memory pattern (16 B in, 32 B out) is what
+//     matters for the port, not the intrinsic.
+//
+// n8 = n/8: the launcher passes the COUNT OF GROUPS, not the element count, and a trailing partial
+// group of fewer than eight f16 values is simply not processed — that is CUDA's behaviour (integer
+// division truncates) and is reproduced here rather than "fixed".
+#version 450
+
+layout(local_size_x = 256) in;   // the CUDA launcher's fixed block size (blocks_for default t=256)
+
+layout(std430, binding = 0) readonly buffer SRC { uint v[]; } bs;   // eight f16 per uint4 = four uints
+layout(std430, binding = 1) buffer DST { float v[]; } bd;           // eight f32 per group = two float4s
+
+layout(push_constant) uniform PC { uint n8; } pc;   // GROUPS, not elements (kernels.cu:2708 passes n/8)
+
+// f16 bits -> f32.  Exact for every finite f16; the subnormal path shifts the mantissa up with a
+// BOUNDED scan rather than a data-dependent while loop (see round_f16.comp's note on RADV).
+float f16_bits_to_f32(uint h) {
+    const uint sign = (h & 0x8000u) << 16u;
+    const uint exp = (h >> 10u) & 0x1Fu;
+    const uint man = h & 0x3FFu;
+    if (exp == 0u) {
+        if (man == 0u) return uintBitsToFloat(sign);                 // +-0
+        uint m = man << 22u;                                          // into f32's mantissa slot
+        uint shift = 0u;
+        for (uint k = 0u; k < 10u; ++k) {                             // BOUNDED: man is 10 bits
+            if ((m & 0x40000000u) != 0u) break;
+            m <<= 1u;
+            ++shift;
+        }
+        const int e = (1 - 15) - int(shift);
+        m &= 0x7FFFFFu;
+        return uintBitsToFloat(sign | (uint(e + 127) << 23u) | m);
+    }
+    if (exp == 0x1Fu) return uintBitsToFloat(sign | 0x7F800000u | (man << 13u));   // inf / NaN
+    return uintBitsToFloat(sign | ((exp - 15u + 127u) << 23u) | (man << 13u));
+}
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n8) return;
+    // Four uints hold the eight f16 values: low half of each uint is element 2k, high half 2k+1.
+    const uint w0 = bs.v[i * 4u + 0u];
+    const uint w1 = bs.v[i * 4u + 1u];
+    const uint w2 = bs.v[i * 4u + 2u];
+    const uint w3 = bs.v[i * 4u + 3u];
+    // dst[2i] = (a.x, a.y, b.x, b.y) from the first two uints; dst[2i+1] from the last two.
+    bd.v[i * 8u + 0u] = f16_bits_to_f32(w0 & 0xFFFFu);
+    bd.v[i * 8u + 1u] = f16_bits_to_f32(w0 >> 16u);
+    bd.v[i * 8u + 2u] = f16_bits_to_f32(w1 & 0xFFFFu);
+    bd.v[i * 8u + 3u] = f16_bits_to_f32(w1 >> 16u);
+    bd.v[i * 8u + 4u] = f16_bits_to_f32(w2 & 0xFFFFu);
+    bd.v[i * 8u + 5u] = f16_bits_to_f32(w2 >> 16u);
+    bd.v[i * 8u + 6u] = f16_bits_to_f32(w3 & 0xFFFFu);
+    bd.v[i * 8u + 7u] = f16_bits_to_f32(w3 >> 16u);
+}

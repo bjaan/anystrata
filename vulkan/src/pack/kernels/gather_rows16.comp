@@ -1,0 +1,53 @@
+// vulkan/src/pack/kernels/gather_rows16.comp — strata::prefill::gather_rows16: copy whole rows of a
+// 16-bit tensor by source index, eight elements (one uint4) per thread.
+//
+// Line-by-line translation of src/prefill/kernels.cu:1933 gather_rows16_kernel with its launcher at :2614:
+//
+//   const int64_t i = blockIdx.x*blockDim.x + threadIdx.x;   // one uint4 (8 bf16)
+//   const int64_t per = width / 8;
+//   if (i >= n * per) return;
+//       -> one index per thread over n*per GROUPS of eight elements; exact grid, no cap, no stride loop.
+//          `per` is the row width in uint4 units, so width must be a multiple of 8 — CUDA's integer
+//          division truncates and silently drops a partial trailing group, which is reproduced here
+//          rather than "fixed".
+//   r = i / per, j = i % per
+//       -> the row and the within-row group.
+//   dst[r*per + j] = x[src[r]*per + j]
+//       -> a ROW-indexed gather: every group of row r comes from source row src[r].  The indirection is
+//          the point — this is how the prompt path collects the expert rows it needs.
+//
+// GLSL has no uint4 storage-buffer element, so each thread moves four uints (16 bytes) explicitly.  The
+// memory pattern is what matters: a contiguous 16-byte read from the source row and a contiguous 16-byte
+// write to the destination, matching CUDA's vectorised copy.
+//
+// No arithmetic — a copy with an index indirection — so the result is bit-exact by construction.
+//
+// NOTE on the caller: prefill.cpp:3834 passes N = 2560 (Flash-Next's n_embd, hardcoded at :129).
+// Qwen4-35B-A3B uses 2048.  The kernel takes width as a parameter so it is not itself Flash-Next-bound,
+// but the call site is; recorded here so the mismatch is visible rather than discovered later.
+#version 450
+
+layout(local_size_x = 256) in;   // the CUDA launcher's fixed block size (blocks_for default t=256)
+
+layout(std430, binding = 0) readonly buffer X { uint v[]; } bx;   // source rows, as uints
+layout(std430, binding = 1) readonly buffer SRC { int v[]; } bs;  // per-row source index
+layout(std430, binding = 2) buffer DST { uint v[]; } bd;          // destination rows
+
+layout(push_constant) uniform PC {
+    uint n;      // destination rows
+    uint per;    // row width in uint4 (8-element) units = width/8
+} pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n * pc.per) return;
+    const uint r = i / pc.per;   // destination row
+    const uint j = i % pc.per;   // which 8-element group within the row
+    // The source row comes from the index table; a negative or out-of-range entry would read outside
+    // the buffer, exactly as CUDA's reinterpret_cast would.  The caller's table is trusted here too.
+    const uint sr = uint(bs.v[r]);
+    bd.v[i * 4u + 0u] = bx.v[sr * pc.per * 4u + j * 4u + 0u];
+    bd.v[i * 4u + 1u] = bx.v[sr * pc.per * 4u + j * 4u + 1u];
+    bd.v[i * 4u + 2u] = bx.v[sr * pc.per * 4u + j * 4u + 2u];
+    bd.v[i * 4u + 3u] = bx.v[sr * pc.per * 4u + j * 4u + 3u];
+}

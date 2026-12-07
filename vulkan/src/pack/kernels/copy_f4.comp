@@ -1,0 +1,30 @@
+// vulkan/src/pack/kernels/copy_f4.comp — strata::prefill::copy_f32_wide's bulk copy: float4 at a time.
+//
+// Line-by-line translation of src/prefill/kernels.cu:2596 copy_f4_kernel with its launcher at :2601.
+// This is the FIRST kernel ported here whose work is a VECTOR type rather than scalars: CUDA moves a
+// float4 (16 bytes) per thread through a grid-stride loop capped at 4096 blocks (kernels.cu:2603).
+// GLSL has float4 as a vector, so the copy stays one instruction per thread and the 16-byte pattern is
+// preserved — which matters because the launcher's cap assumes that width.
+//
+// The launcher also handles a trailing partial group of fewer than four floats by calling copy_i32 on
+// the remainder (kernels.cu:2605); that half lives in copy_f32_wide_vk.cpp, not here.  This kernel sees
+// n4 = n/4 GROUPS and nothing else.
+#version 450
+
+layout(local_size_x = 256) in;   // the CUDA launcher's fixed block size (kernels.cu:2603)
+
+layout(std430, binding = 0) readonly buffer SRC { float v[]; } bs;
+layout(std430, binding = 1) buffer DST { float v[]; } bd;
+
+layout(push_constant) uniform PC { uint n4; uint stride; } pc;   // GROUPS of four floats
+
+void main() {
+    for (uint i = gl_GlobalInvocationID.x; i < pc.n4; i += pc.stride) {
+        // One float4 per thread: four consecutive floats, copied whole.
+        const uint base = i * 4u;
+        bd.v[base + 0u] = bs.v[base + 0u];
+        bd.v[base + 1u] = bs.v[base + 1u];
+        bd.v[base + 2u] = bs.v[base + 2u];
+        bd.v[base + 3u] = bs.v[base + 3u];
+    }
+}

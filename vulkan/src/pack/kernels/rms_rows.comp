@@ -1,0 +1,70 @@
+// vulkan/src/pack/kernels/rms_rows.comp — strata::prefill::rms_rows, the pack path's RMS norm over rows.
+//
+// Line-by-line translation of src/prefill/kernels.cu's rms_rows_kernel (:1991) with its block_sum
+// helper (:87) and the launcher at :2736 (grid = rows, block = 256):
+//
+//   __shared__ float sh[32];  float* r = x + blockIdx.x * ld;
+//       -> one workgroup per row, r = X's row at row * ld.  ld is the ROW STRIDE and differs from
+//          cols: the CUDA kernel normalises over `cols` but walks a stride of `ld`, so a padded row
+//          keeps its tail untouched.  Both are carried here; conflating them would silently change
+//          which elements are read.
+//   for (c = tid; c < cols; c += blockDim.x) ss += r[c]*r[c];
+//       -> strided loop, same per-thread accumulation order (this is what the fp contract turns on).
+//   block_sum: warp_sum chain 16,8,4,2,1; lane0 writes sh[w]; then threads < nw sum in ORDER.
+//       -> subgroupShuffleXor at the SAME offsets.  gfx1013 subgroups are 64-wide by default, but an
+//          xor chain with offsets <= 16 never crosses a 32-lane aligned boundary, so each 32-lane
+//          block sums independently either way (the poly rms_norm.comp documents the same argument).
+//          The final walk is index-order over part[0 .. threads/32), not subgroup order.
+//   rsqrtf(sum / cols + eps)  ->  1.0 / sqrt(...) — see the contraction note below.
+//   r[c] = s * r[c] * w[c];   ->  left-to-right: (s * v) * w, matching CUDA's operand order exactly.
+//
+// fp32 contraction caveat: glslc keeps a*b+c uncontracted unless -O contracts it, and RADV may
+// contract in its own compiler; the parity test's rel tolerance is the contract (PORT-STATUS law).
+// rsqrtf is a hardware approximate reciprocal square root on CUDA; GLSL has no rsqrt, so 1/sqrt is
+// the nearest expressible form and the parity band must absorb the difference.
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+layout(local_size_x = 256) in;   // the CUDA launcher's fixed block size (kernels.cu:2737)
+
+layout(std430, binding = 0) buffer X { float v[]; } bx;   // rows x ld, in place (CUDA writes r[c])
+layout(std430, binding = 1) readonly buffer W { float v[]; } bw;   // cols weights
+
+layout(push_constant) uniform PC {
+    uint cols;      // elements normalised per row
+    uint ld;        // row stride in elements (>= cols)
+    uint eps_bits;  // float bits, so the value survives the push-constant round trip exactly
+} pc;
+
+shared float part[8];   // 256 / 32 warps
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint cols = pc.cols;
+    const uint base = row * pc.ld;
+    const float eps = uintBitsToFloat(pc.eps_bits);
+
+    float ss = 0.0;
+    for (uint c = tid; c < cols; c += 256u) {
+        const float v = bx.v[base + c];
+        ss += v * v;
+    }
+
+    // warp_sum: the CUDA __shfl_xor chain, offsets 16, 8, 4, 2, 1 in that order.
+    for (uint o = 16u; o > 0u; o >>= 1u) ss += subgroupShuffleXor(ss, o);
+    if ((tid & 31u) == 0u) part[tid >> 5u] = ss;
+    barrier();
+
+    // block_sum's tail: threads < nw read sh[], warp 0 sums them, thread 0 publishes.  The sum runs
+    // in index order here rather than by a second xor chain — the same value, since nw <= 8 and the
+    // CUDA path's own chain over a zero-padded first warp reduces to this order for nw <= 32.
+    float t = 0.0;
+    for (uint k = 0u; k < 8u; ++k) t += part[k];
+
+    const float s = 1.0 / sqrt(t / float(cols) + eps);
+    for (uint c = tid; c < cols; c += 256u) {
+        bx.v[base + c] = (s * bx.v[base + c]) * bw.v[c];
+    }
+}

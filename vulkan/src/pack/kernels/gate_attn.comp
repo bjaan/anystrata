@@ -1,0 +1,74 @@
+// vulkan/src/pack/kernels/gate_attn.comp — strata::prefill::gate_attn: the attention output gated by a
+// sigmoid over the query's second half, written as f16.
+//
+// Line-by-line translation of src/prefill/kernels.cu:2030 gate_attn_kernel with its launcher at :2766:
+//
+//   const int64_t i = blockIdx.x*blockDim.x + threadIdx.x;  if (i >= T*24*256) return;
+//       -> one index per thread, exact grid (blocks_for(T*24*256)), NO cap and NO grid-stride loop —
+//          the f16_to_f32_wide / sums_to_f16 shape.
+//   t = i/(24*256), h = (i/256)%24, d = i%256
+//       -> the index decomposes into (token, head, dim).  24 heads and 256 dims are HARDCODED in the
+//          CUDA kernel, as they are in its sibling split_q_kernel (:2026) — this is Flash-Next's shape,
+//          not a parameter.  Reproduced verbatim rather than generalised: changing them would change
+//          which element each thread reads.
+//   o16[t*ld16 + h*256 + d] = hf(a[i] * sigmoid(qf[t*24*512 + h*512 + 256 + d]))
+//       -> TWO different layouts: `a` is dense [T][24][256] indexed by the flat i, while `qf` is the
+//          UNSPLIT query [T][24][512] — the gate reads its SECOND half (offset 256 within each head's
+//          512).  That offset is the whole point of the kernel: split_q_kernel (:2028) takes the first
+//          half for the Q projection, and this takes the second half as the gate.
+//   hf() is the NON-saturating f32->f16 (kernels.cu:44), NOT hf_sat — so an overflow here becomes an
+//          infinity, which is CUDA's behaviour and must not be "fixed".
+//
+// expf: strata_prefill does NOT compile with --use_fast_math (CMakeLists.txt:732 has no such option),
+// so CUDA uses the accurate expf.  GLSL's exp() is likewise the accurate one; the parity band absorbs
+// any last-bit difference between the two implementations.
+#version 450
+
+layout(local_size_x = 256) in;   // the CUDA launcher's fixed block size (blocks_for default t=256)
+
+layout(std430, binding = 0) readonly buffer A { float v[]; } ba;      // [T][24][256], dense
+layout(std430, binding = 1) readonly buffer QF { float v[]; } bq;     // [T][24][512], UNSPLIT query
+layout(std430, binding = 2) buffer O { uint v[]; } bo;                // f16 images, low 16 bits
+
+layout(push_constant) uniform PC {
+    uint T;        // tokens
+    uint ld16;     // output row stride in ELEMENTS (the launcher defaults it to 24*256 when 0)
+} pc;
+
+// f32 -> f16 bits, round-to-nearest-even.  A NaN is exponent-field 0xFF with a nonzero mantissa and
+// becomes 0x7E00; anything past the range overflows to infinity (0x7C00).  Testing "man != 0" alone
+// would misread an overflowing finite value as a NaN — see to_f16.comp for the measured detail.
+uint f16_rn_bits(float f) {
+    const uint b = floatBitsToUint(f);
+    const uint sign = (b >> 16u) & 0x8000u;
+    int exp = int((b >> 23u) & 0xFFu) - 127 + 15;
+    uint man = b & 0x7FFFFFu;
+    if (((b >> 23u) & 0xFFu) == 0xFFu && man != 0u) return sign | 0x7E00u;   // NaN
+    if (exp >= 31) return sign | 0x7C00u;                                     // overflow -> infinity
+    if (exp <= 0) {
+        man |= 0x800000u;
+        const uint sh = uint(1 - exp) + 13u;
+        uint h = (sh >= 32u) ? 0u : (man >> sh);
+        const uint rem = (sh >= 32u) ? 0u : (man & ((1u << sh) - 1u));
+        if (sh < 32u && (rem > (1u << (sh - 1u)) || (rem == (1u << (sh - 1u)) && (h & 1u) != 0u))) h++;
+        return sign | h;
+    }
+    uint hman = man >> 13u;
+    uint rem = man & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hman & 1u) != 0u)) {
+        hman++;
+        if (hman == 0x400u) { hman = 0u; exp++; if (exp >= 31) return sign | 0x7C00u; }
+    }
+    return sign | (uint(exp) << 10u) | hman;
+}
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.T * 24u * 256u) return;
+    const uint t = i / (24u * 256u);
+    const uint h = (i / 256u) % 24u;
+    const uint d = i % 256u;
+    // The gate reads the query's SECOND half: +256 within each head's 512-wide row.
+    const float g = 1.0f / (1.0f + exp(-bq.v[t * 24u * 512u + h * 512u + 256u + d]));
+    bo.v[t * pc.ld16 + h * 256u + d] = f16_rn_bits(ba.v[i] * g);
+}

@@ -1,0 +1,76 @@
+// vulkan/src/pack/kernels/swiglu_pair.comp — strata::prefill::swiglu_pair: the SwiGLU activation over a
+// gate/up pair, written as saturating f16.
+//
+// Line-by-line translation of src/prefill/kernels.cu:1926 swiglu_pair_kernel with its launcher at :2585:
+//
+//   const int64_t i = blockIdx.x*blockDim.x + threadIdx.x;  if (i >= n*640) return;
+//       -> one index per thread, exact grid (blocks_for(n*640)), NO cap and NO grid-stride loop.
+//   h16[i] = hf_sat(a / (1.0f + __expf(-a)) * u[i]);   where a = g[i]
+//       -> SiLU(a) * u, then SATURATING f16 (hf_sat, kernels.cu:62): clamp to +-65504 before converting,
+//          with NaN preserved rather than clamped.  Same rule sums_to_f16 ports; see that .comp for the
+//          measured detail on why the NaN branch cannot route through the plain encoder.
+//
+// TWO things here are deliberate and worth stating rather than "fixing":
+//
+//   * __expf, NOT expf.  CUDA's double-underscore spelling is the FAST intrinsic (a hardware approximation),
+//     not the accurate libm function — and strata_prefill does not compile with --use_fast_math, so this
+//     kernel opts into it explicitly at the call site.  GLSL has no fast-exp intrinsic; exp() is the
+//     accurate one.  The parity band therefore absorbs a real difference in the exponential, which is why
+//     this test's band is wider than an exact-copy kernel's and narrower than a loose one.
+//   * 640 is HARDCODED — Flash-Next's expert_feed_forward_length.  Qwen4-35B-A3B uses 512, so this kernel
+//     as written does not fit that model's width.  Ported verbatim anyway: changing the constant would
+//     change which elements each thread reads, and a port is not the place to silently retune geometry.
+//     Recorded here so the mismatch is visible rather than discovered later.
+#version 450
+
+layout(local_size_x = 256) in;   // the CUDA launcher's fixed block size (blocks_for default t=256)
+
+layout(std430, binding = 0) readonly buffer G { float v[]; } bg;    // gate
+layout(std430, binding = 1) readonly buffer U { float v[]; } bu;    // up
+layout(std430, binding = 2) buffer H { uint v[]; } bh;              // f16 images, low 16 bits
+
+layout(push_constant) uniform PC { uint n; } pc;   // ROWS; the kernel covers n*640 elements
+
+// f32 -> f16 bits, round-to-nearest-even.  A NaN is exponent-field 0xFF with a nonzero mantissa and
+// becomes 0x7E00; anything past the range overflows to infinity (0x7C00).  Testing "man != 0" alone
+// would misread an overflowing finite value as a NaN — measured against __float2half_rn.
+uint f16_rn_bits(float f) {
+    const uint b = floatBitsToUint(f);
+    const uint sign = (b >> 16u) & 0x8000u;
+    int exp = int((b >> 23u) & 0xFFu) - 127 + 15;
+    uint man = b & 0x7FFFFFu;
+    if (((b >> 23u) & 0xFFu) == 0xFFu && man != 0u) return sign | 0x7E00u;   // NaN
+    if (exp >= 31) return sign | 0x7C00u;                                     // overflow -> infinity
+    if (exp <= 0) {
+        man |= 0x800000u;
+        const uint sh = uint(1 - exp) + 13u;
+        uint h = (sh >= 32u) ? 0u : (man >> sh);
+        const uint rem = (sh >= 32u) ? 0u : (man & ((1u << sh) - 1u));
+        if (sh < 32u && (rem > (1u << (sh - 1u)) || (rem == (1u << (sh - 1u)) && (h & 1u) != 0u))) h++;
+        return sign | h;
+    }
+    uint hman = man >> 13u;
+    uint rem = man & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hman & 1u) != 0u)) {
+        hman++;
+        if (hman == 0x400u) { hman = 0u; exp++; if (exp >= 31) return sign | 0x7C00u; }
+    }
+    return sign | (uint(exp) << 10u) | hman;
+}
+
+// hf_sat: clamp to +-65504 then convert, EXCEPT NaN which passes through untouched.
+uint hf_sat_bits(float f) {
+    if (isnan(f)) {
+        const uint b = floatBitsToUint(f);
+        return ((b >> 16u) & 0x8000u) | 0x7E00u;   // keep the sign and a quiet-NaN mantissa
+    }
+    return f16_rn_bits(clamp(f, -65504.0, 65504.0));
+}
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n * 640u) return;
+    const float a = bg.v[i];
+    // SiLU(a) = a * sigmoid(a), written as the CUDA source writes it: a / (1 + exp(-a)).
+    bh.v[i] = hf_sat_bits(a / (1.0 + exp(-a)) * bu.v[i]);
+}

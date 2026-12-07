@@ -1,0 +1,51 @@
+// vulkan/src/pack/kernels/to_bf16.comp — strata::prefill::to_bf16: f32 -> BF16, with the optional
+// low-half residual that the BF16x2 GEMMs consume.
+//
+// Line-by-line translation of src/prefill/kernels.cu:2095 to_bf16_kernel with its launcher at :2367:
+//
+//   for (i = blockIdx.x*blockDim.x + threadIdx.x; i < n; i += gridDim.x*blockDim.x)
+//       -> grid-stride, the capped-at-4096-blocks shape of to_f16/round_f16 (kernels.cu:2369).
+//   const uint16_t h = act16(x[i]);   y[i] = h;
+//       act16 is a COMPILE-TIME choice on CUDA: the #else arm at :84 is `bf(f)`, and the flag-reading
+//       hf_sat() arm at :82 is inside #if defined(__HIPCC__).  This ports the CUDA path, so act16 == bf.
+//   if (ylo) ylo[i] = bf_lo(x[i], h);
+//       -> bf(f - bitcast(hi << 16)) (:42): what the BF16 image left out of f, itself in BF16.  W.hi +
+//          W.lo carries ~16 mantissa bits, per the source comment at :40-41.
+//
+// bf() (:35) is round-to-nearest-even on the truncated high half: u += 0x7fff + ((u >> 16) & 1), then
+// take the top 16 bits.  The +1 when the kept bit is odd is what makes it RNE rather than truncation;
+// note it can carry into the exponent, which is correct and must not be masked off.
+//
+// Y and YLO are uint buffers (GLSL has no 16-bit storage element); each invocation writes one uint
+// whose low 16 bits hold the image, as to_f16.comp documents.  YLO is optional: bound as X with
+// has_ylo = 0 when the caller passes null, the same dummy-binding rule store_f16 uses.
+#version 450
+
+layout(local_size_x = 256) in;   // the CUDA launcher's fixed block size (kernels.cu:2369)
+
+layout(std430, binding = 0) readonly buffer X { float v[]; } bx;
+layout(std430, binding = 1) buffer Y { uint v[]; } by;    // BF16 images, low 16 bits
+layout(std430, binding = 2) buffer YLO { uint v[]; } blo; // residual images (bound as X when unused)
+
+layout(push_constant) uniform PC { uint n; uint stride; uint has_ylo; } pc;
+
+// f32 -> BF16, round-to-nearest-even on the truncated high half (kernels.cu:35 bf()).
+uint bf_bits(float f) {
+    uint u = floatBitsToUint(f);
+    u += 0x7FFFu + ((u >> 16u) & 1u);
+    return (u >> 16u) & 0xFFFFu;
+}
+
+float bf_to_f32(uint h) {   // the widening bf_lo needs: BF16 bits back to f32, exact
+    uint u = h << 16u;
+    return uintBitsToFloat(u);
+}
+
+void main() {
+    for (uint i = gl_GlobalInvocationID.x; i < pc.n; i += pc.stride) {
+        const float v = bx.v[i];
+        const uint hi = bf_bits(v);
+        by.v[i] = hi;
+        if (pc.has_ylo != 0u) blo.v[i] = bf_bits(v - bf_to_f32(hi));
+    }
+}

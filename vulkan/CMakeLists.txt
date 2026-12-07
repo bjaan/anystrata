@@ -312,6 +312,59 @@ strata_vk_kernel(store_q8 SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/kernels C
 
 # Phase 4.2: the _at twins (card-time rows from the engine's at_ cell; the graph replay path).
 strata_vk_kernel(store_f16_at SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/kernels COMP store_f16_at.comp LAUNCHER src/poly/kernels/store_f16_at_vk.cpp)
+
+# Phase 7.1: the pack path's first real kernel. strata::prefill::rms_rows — one workgroup a row, the
+# CUDA launcher's fixed block of 256 (kernels.cu:2737), so there is ONE variant rather than poly
+# rms_norm's four sum_threads sizes and the strided ss loop's partition matches by construction.
+# x is normalised IN PLACE (CUDA writes r[c] back), so X is bound read-write and the rw mask names it.
+strata_vk_kernel(rms_rows SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP rms_rows.comp LAUNCHER src/pack/kernels/rms_rows_vk.cpp)
+# Phase 7.1: the f32 -> f16 image (kernels.cu:2083).  CUDA's hf() is NOT saturating — only the HIP
+# build's hf_sat() is — so this ports the CUDA rule and leaves saturation out deliberately.
+strata_vk_kernel(to_f16 SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP to_f16.comp LAUNCHER src/pack/kernels/to_f16_vk.cpp)
+# Phase 7.1: round_f16 (kernels.cu:2091) — f32 -> f16 -> f32, bit-exact like to_f16 since the result
+# is exactly representable in f32.  copy_i32 (kernels.cu:2590) — its launcher clamps at 256 blocks,
+# NOT to_f16's 4096 (kernels.cu:2611), so the stride differs and is reproduced per kernel.
+strata_vk_kernel(round_f16 SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP round_f16.comp LAUNCHER src/pack/kernels/round_f16_vk.cpp)
+strata_vk_kernel(copy_i32 SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP copy_i32.comp LAUNCHER src/pack/kernels/copy_i32_vk.cpp)
+# Phase 7.1: to_bf16 (kernels.cu:2095) with its optional low-half residual for the BF16x2 GEMMs.
+# CUDA's act16 is bf(f) — the flag-reading hf_sat() arm is inside #if defined(__HIPCC__), so this
+# ports the CUDA path and no saturation is involved.
+strata_vk_kernel(to_bf16 SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP to_bf16.comp LAUNCHER src/pack/kernels/to_bf16_vk.cpp)
+# Phase 7.1: f16_to_f32_wide (kernels.cu:2678) — eight f16 widened to eight f32 per thread.  NOT a
+# grid-stride kernel: one index per thread, grid sized exactly by blocks_for(n/8), and the push
+# constant carries the GROUP count as CUDA passes it.  A partial trailing group is not processed,
+# which is what integer division does in CUDA too.
+strata_vk_kernel(f16_to_f32_wide SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP f16_to_f32_wide.comp LAUNCHER src/pack/kernels/f16_to_f32_wide_vk.cpp)
+# Phase 7.1: copy_f32_wide (kernels.cu:2596/2601) — a float4 bulk copy PLUS a trailing partial group
+# handled by calling the already-ported copy_i32 on the remainder (kernels.cu:2605).  Skipping that
+# second half would leave up to three floats uncopied for any n not divisible by four: a silent wrong
+# answer, not a crash.  The .comp is named copy_f4 because that is the CUDA kernel's name.
+strata_vk_kernel(copy_f4 SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP copy_f4.comp LAUNCHER src/pack/kernels/copy_f32_wide_vk.cpp)
+# Phase 7.1: sums_to_f16 (kernels.cu:2674) — the SATURATING f32 -> f16, hf_sat not hf: clamps to
+# +-65504 so a massive activation cannot become inf and then NaN downstream, while NaN itself passes
+# through untouched (clamp() would destroy it).  blocks_for(n) with NO cap, unlike to_f16's 4096.
+strata_vk_kernel(sums_to_f16 SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP sums_to_f16.comp LAUNCHER src/pack/kernels/sums_to_f16_vk.cpp)
+# Phase 7.1: gate_attn (kernels.cu:2030) — the attention output gated by a sigmoid over the query's
+# SECOND half (+256 within each head's 512-wide unsplit row; split_q_kernel takes the first half).
+# 24 heads and 256 dims are hardcoded in CUDA, as in split_q_kernel, so they are not parameters here.
+strata_vk_kernel(gate_attn SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gate_attn.comp LAUNCHER src/pack/kernels/gate_attn_vk.cpp)
+# Phase 7.1: split_q (kernels.cu:2024) — gate_attn's sibling, same index decomposition, but it gathers
+# the FIRST half (+d) of each head's unsplit query row where gate_attn reads the second (+256+d).
+# A pure gather with no arithmetic, so parity is exact by construction.
+strata_vk_kernel(split_q SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP split_q.comp LAUNCHER src/pack/kernels/split_q_vk.cpp)
+# Phase 7.1: swiglu_pair (kernels.cu:1926) — SiLU(gate)*up as SATURATING f16 (hf_sat).  Uses __expf,
+# CUDA's FAST intrinsic, not expf; GLSL has no fast-exp so the band absorbs a real difference.  The 640
+# is Flash-Next's n_ff hardcoded in CUDA — Qwen4 uses 512, so this kernel does not fit that width.
+strata_vk_kernel(swiglu_pair SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP swiglu_pair.comp LAUNCHER src/pack/kernels/swiglu_pair_vk.cpp)
+# Phase 7.1: gather_rows16 (kernels.cu:1933) — a ROW-indexed gather of 16-bit rows, eight elements
+# (one uint4) per thread, source row taken from an index table.  width must be a multiple of 8; CUDA's
+# width/8 truncates and drops a partial trailing group, reproduced rather than fixed.  The caller passes
+# N=2560 (Flash-Next's n_embd); Qwen4 uses 2048 — the kernel takes width as a parameter, the call site is bound.
+strata_vk_kernel(gather_rows16 SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gather_rows16.comp LAUNCHER src/pack/kernels/gather_rows16_vk.cpp)
+# Phase 7.1: moe_combine (kernels.cu:1941) — the routed experts' weighted sum plus the shared expert's
+# gated contribution.  CUDA prefers a float4 twin when aligned and states the two are BITWISE EQUAL, so
+# the scalar arm covers both.  N=2560 and K=10 are Flash-Next's; Qwen4 uses 2048 and 8 — ported verbatim.
+strata_vk_kernel(moe_combine SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP moe_combine.comp LAUNCHER src/pack/kernels/moe_combine_vk.cpp)
 strata_vk_kernel(store_q8_at SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/kernels COMP store_q8_at.comp LAUNCHER src/poly/kernels/store_q8_at_vk.cpp)
 
 # Task 2.19: poly likeliest (the sampler argmax; one workgroup of 1024 like the CUDA <<<1,1024>>>).
@@ -1033,7 +1086,26 @@ add_executable(anystrata-pack-vk
 target_include_directories(anystrata-pack-vk PRIVATE
   ${STRATA_ROOT}/include ${STRATA_VK_GGML_DIR}/include ${STRATA_ROOT}/src/poly)
 target_compile_definitions(anystrata-pack-vk PRIVATE STRATA_HAVE_QWEN35=1 STRATA_NATIVE_EXPERTS=1)
+# Phase 7.1: the ported prefill kernels, each BEFORE strata_vk_pack_stubs so the real definition wins
+# the link (gen_pack_stubs.py's own law: "the trap object sits at LINK TAIL").  Without these the engine
+# keeps halting on the traps even though the launchers exist and pass parity — measured: nm on the binary
+# showed rms_rows/to_f16/moe_combine resolving to libstrata_vk_pack_stubs.a, not to the ported launchers.
+set(VK_PACK_PORTED_KERNELS
+  strata_vk_kernel_rms_rows
+  strata_vk_kernel_to_f16
+  strata_vk_kernel_copy_i32
+  strata_vk_kernel_round_f16
+  strata_vk_kernel_to_bf16
+  strata_vk_kernel_f16_to_f32_wide
+  strata_vk_kernel_copy_f4          # copy_f32_wide's bulk arm; its launcher also calls copy_i32
+  strata_vk_kernel_sums_to_f16
+  strata_vk_kernel_gate_attn
+  strata_vk_kernel_split_q
+  strata_vk_kernel_swiglu_pair
+  strata_vk_kernel_gather_rows16
+  strata_vk_kernel_moe_combine)
 target_link_libraries(anystrata-pack-vk PRIVATE
+  ${VK_PACK_PORTED_KERNELS}
   strata_vk_pack_gemm
   strata_vk_kernels_cpu
   ${VK_POLY_ENGINE_LIBS}
@@ -1159,6 +1231,110 @@ add_executable(ik2_unpack_segments_vk_parity src/tests/ik2_unpack_segments_vk_pa
 target_include_directories(ik2_unpack_segments_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(ik2_unpack_segments_vk_parity PRIVATE strata_vk_kernel_ik2_unpack_segments strata_vk_runtime strata_vk_compat)
 add_test(NAME ik2_unpack_segments_vk_parity COMMAND ik2_unpack_segments_vk_parity)
+
+# Phase 7.1: the pack path's first ported kernel, against a double reference (not another engine —
+# there is no CUDA box for this family).  The padded case is the one that matters: a port that
+# conflated cols with ld would pass a square test and corrupt the row tail here.
+add_executable(pack_rms_rows_vk_parity src/tests/pack_rms_rows_vk_parity.cpp)
+target_include_directories(pack_rms_rows_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(pack_rms_rows_vk_parity PRIVATE strata_vk_kernel_rms_rows strata_vk_runtime strata_vk_compat)
+add_test(NAME pack_rms_rows_vk_parity COMMAND pack_rms_rows_vk_parity)
+
+# Phase 7.1: to_f16 is BIT-EXACT — f32->f16 rounding is a deterministic function of the input bits,
+# with no accumulation order to match, so the test compares words against two independent host
+# spellings (SSE2 cvtps_ph and a hand-written RNE) rather than a relative band.
+add_executable(pack_to_f16_vk_parity src/tests/pack_to_f16_vk_parity.cpp)
+target_include_directories(pack_to_f16_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(pack_to_f16_vk_parity PRIVATE -mf16c)   # the SSE2 RNE reference (the ik2_rms parity precedent)
+target_link_libraries(pack_to_f16_vk_parity PRIVATE strata_vk_kernel_to_f16 strata_vk_runtime strata_vk_compat)
+add_test(NAME pack_to_f16_vk_parity COMMAND pack_to_f16_vk_parity)
+
+# Phase 7.1: round_f16 and copy_i32 are both BIT-EXACT — neither has an accumulation order, so the
+# tests compare words against independent host references rather than a relative band.
+add_executable(pack_round_f16_vk_parity src/tests/pack_round_f16_vk_parity.cpp)
+target_include_directories(pack_round_f16_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(pack_round_f16_vk_parity PRIVATE -mf16c)   # the SSE2 RNE reference
+target_link_libraries(pack_round_f16_vk_parity PRIVATE strata_vk_kernel_round_f16 strata_vk_runtime strata_vk_compat)
+add_test(NAME pack_round_f16_vk_parity COMMAND pack_round_f16_vk_parity)
+
+add_executable(pack_copy_i32_vk_parity src/tests/pack_copy_i32_vk_parity.cpp)
+target_include_directories(pack_copy_i32_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(pack_copy_i32_vk_parity PRIVATE strata_vk_kernel_copy_i32 strata_vk_runtime strata_vk_compat)
+add_test(NAME pack_copy_i32_vk_parity COMMAND pack_copy_i32_vk_parity)
+
+# Phase 7.1: to_bf16 is BIT-EXACT — BF16 rounding has no accumulation order, so the test compares
+# words against an independent host spelling and separately checks the hi+lo reconstruction property
+# (~1e-5 of the FP32 value, the source's own claim at kernels.cu:40-41).
+add_executable(pack_to_bf16_vk_parity src/tests/pack_to_bf16_vk_parity.cpp)
+target_include_directories(pack_to_bf16_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(pack_to_bf16_vk_parity PRIVATE strata_vk_kernel_to_bf16 strata_vk_runtime strata_vk_compat)
+add_test(NAME pack_to_bf16_vk_parity COMMAND pack_to_bf16_vk_parity)
+
+# Phase 7.1: f16_to_f32_wide is BIT-EXACT — widening f16 to f32 is exact, so the test compares words
+# and additionally pins the GROUP layout (a swapped half would widen correctly but land wrong) and the
+# truncated tail (n/8 groups; a partial group must stay untouched, as CUDA's integer division does).
+add_executable(pack_f16_to_f32_wide_vk_parity src/tests/pack_f16_to_f32_wide_vk_parity.cpp)
+target_include_directories(pack_f16_to_f32_wide_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(pack_f16_to_f32_wide_vk_parity PRIVATE strata_vk_kernel_f16_to_f32_wide strata_vk_runtime strata_vk_compat)
+add_test(NAME pack_f16_to_f32_wide_vk_parity COMMAND pack_f16_to_f32_wide_vk_parity)
+
+# Phase 7.1: copy_f32_wide — exact word compare, and every ragged residue (tail=1,2,3) plus n<4 where
+# ONLY the copy_i32 tail path runs.  Skipping that half would leave up to three floats uncopied: a
+# silent wrong answer invisible to any test whose n is a multiple of four.
+add_executable(pack_copy_f32_wide_vk_parity src/tests/pack_copy_f32_wide_vk_parity.cpp)
+target_include_directories(pack_copy_f32_wide_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# copy_f32_wide's launcher CALLS copy_i32 for the trailing partial group, so that kernel's
+# library is a link dependency too — not just copy_f4's.
+target_link_libraries(pack_copy_f32_wide_vk_parity PRIVATE strata_vk_kernel_copy_f4 strata_vk_kernel_copy_i32 strata_vk_runtime strata_vk_compat)
+add_test(NAME pack_copy_f32_wide_vk_parity COMMAND pack_copy_f32_wide_vk_parity)
+
+# Phase 7.1: sums_to_f16 is BIT-EXACT, and the two properties that separate it from to_f16 are checked
+# explicitly: values past +-65504 SATURATE rather than overflowing to infinity, and NaN survives as NaN
+# (GLSL clamp() would destroy it).  A test over finite values only would notice neither.
+add_executable(pack_sums_to_f16_vk_parity src/tests/pack_sums_to_f16_vk_parity.cpp)
+target_include_directories(pack_sums_to_f16_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(pack_sums_to_f16_vk_parity PRIVATE strata_vk_kernel_sums_to_f16 strata_vk_runtime strata_vk_compat)
+add_test(NAME pack_sums_to_f16_vk_parity COMMAND pack_sums_to_f16_vk_parity)
+
+# Phase 7.1: gate_attn — the case that matters reads the query's SECOND half with the halves differing
+# by a KNOWN factor, so a port reading the first half fails measurably rather than by noise.  A padded
+# ld16 catches ignoring the output stride (every token but the first would move).
+add_executable(pack_gate_attn_vk_parity src/tests/pack_gate_attn_vk_parity.cpp)
+target_include_directories(pack_gate_attn_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(pack_gate_attn_vk_parity PRIVATE strata_vk_kernel_gate_attn strata_vk_runtime strata_vk_compat)
+add_test(NAME pack_gate_attn_vk_parity COMMAND pack_gate_attn_vk_parity)
+
+# Phase 7.1: split_q is BIT-EXACT — a pure gather with no arithmetic.  The distinct-halves case makes
+# the second half differ by a known factor, so reading the wrong half (+256+d, gate_attn's) fails
+# measurably instead of by noise; uniform random data would not distinguish them reliably.
+add_executable(pack_split_q_vk_parity src/tests/pack_split_q_vk_parity.cpp)
+target_include_directories(pack_split_q_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(pack_split_q_vk_parity PRIVATE strata_vk_kernel_split_q strata_vk_runtime strata_vk_compat)
+add_test(NAME pack_split_q_vk_parity COMMAND pack_split_q_vk_parity)
+
+# Phase 7.1: swiglu_pair — f16 output, so the decode applies the SIGN BIT (gate_attn's third bug) and
+# the band reflects f16's half-ulp plus CUDA's __expf vs GLSL exp().  Saturation and NaN preservation
+# are checked explicitly: hf_sat clamps to +-65504 but keeps NaN, unlike to_f16's plain hf().
+add_executable(pack_swiglu_pair_vk_parity src/tests/pack_swiglu_pair_vk_parity.cpp)
+target_include_directories(pack_swiglu_pair_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(pack_swiglu_pair_vk_parity PRIVATE strata_vk_kernel_swiglu_pair strata_vk_runtime strata_vk_compat)
+add_test(NAME pack_swiglu_pair_vk_parity COMMAND pack_swiglu_pair_vk_parity)
+
+# Phase 7.1: gather_rows16 is exact — a row gather with no arithmetic.  The indirection IS the test:
+# identity would pass even if src[] were ignored, so reversed / shuffled / REPEATED-source cases follow.
+# Repeated entries matter because two destination rows may draw from the same source row.
+add_executable(pack_gather_rows16_vk_parity src/tests/pack_gather_rows16_vk_parity.cpp)
+target_include_directories(pack_gather_rows16_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(pack_gather_rows16_vk_parity PRIVATE strata_vk_kernel_gather_rows16 strata_vk_runtime strata_vk_compat)
+add_test(NAME pack_gather_rows16_vk_parity COMMAND pack_gather_rows16_vk_parity)
+
+# Phase 7.1: moe_combine — the FMA chain in k order and __expf vs GLSL exp() both land in the last bits,
+# so the band is the in-tree f32 one (2e-5) rather than exact.  Both row_sd arms are tested: ignoring the
+# optional per-row scale would produce plausible numbers from real data.
+add_executable(pack_moe_combine_vk_parity src/tests/pack_moe_combine_vk_parity.cpp)
+target_include_directories(pack_moe_combine_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(pack_moe_combine_vk_parity PRIVATE strata_vk_kernel_moe_combine strata_vk_runtime strata_vk_compat)
+add_test(NAME pack_moe_combine_vk_parity COMMAND pack_moe_combine_vk_parity)
 
 add_executable(ik2_conv4_vk_parity src/tests/ik2_conv4_vk_parity.cpp)
 target_include_directories(ik2_conv4_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)

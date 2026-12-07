@@ -1,0 +1,20 @@
+// vulkan/src/pack/kernels/copy_i32.comp — strata::prefill::copy_i32, an int32 gather-free copy.
+//
+// Line-by-line translation of src/prefill/kernels.cu:2590 copy_i32_kernel with its launcher at :2608.
+// Note the launcher's DIFFERENT cap from to_f16/round_f16: this one clamps at 256 blocks, not 4096
+// (kernels.cu:2611), so the stride is far coarser and the grid-stride loop runs many iterations per
+// thread.  Reproducing the cap matters — a port that used 4096 would still copy correctly but would
+// not match the launch shape the parity test's contract describes.
+#version 450
+
+layout(local_size_x = 256) in;   // the CUDA launcher's fixed block size (kernels.cu:2611)
+
+layout(std430, binding = 0) readonly buffer SRC { int v[]; } bs;
+layout(std430, binding = 1) buffer DST { int v[]; } bd;
+
+layout(push_constant) uniform PC { uint n; uint stride; } pc;
+
+void main() {
+    for (uint i = gl_GlobalInvocationID.x; i < pc.n; i += pc.stride)
+        bd.v[i] = bs.v[i];
+}

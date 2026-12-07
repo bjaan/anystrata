@@ -1,0 +1,37 @@
+// vulkan/src/pack/kernels/split_q.comp — strata::prefill::split_q: take the FIRST half of each head's
+// unsplit query row, as the Q projection's input.
+//
+// Line-by-line translation of src/prefill/kernels.cu:2024 split_q_kernel with its launcher at :2762.
+// This is gate_attn.comp's sibling and shares its index decomposition exactly:
+//
+//   const int64_t i = blockIdx.x*blockDim.x + threadIdx.x;  if (i >= T*24*256) return;
+//       -> one index per thread, exact grid (blocks_for(T*24*256)), NO cap and NO grid-stride loop.
+//   t = i/(24*256), h = (i/256)%24, d = i%256
+//       -> (token, head, dim).  24 heads and 256 dims are HARDCODED in CUDA, as in gate_attn_kernel;
+//          reproduced verbatim rather than generalised.
+//   q[i] = qf[t*24*512 + h*512 + d]
+//       -> a pure GATHER from the unsplit query [T][24][512] into the dense [T][24][256].  The offset
+//          here is +d (the FIRST half); gate_attn reads +256+d (the SECOND half) as its sigmoid gate.
+//          Reading the wrong half yields plausible numbers from real data, so the parity test makes the
+//          two halves differ by a known factor rather than using noise.
+//
+// No arithmetic at all — a copy with a stride change — so the result is bit-exact by construction and
+// the parity test compares words, not a band.
+#version 450
+
+layout(local_size_x = 256) in;   // the CUDA launcher's fixed block size (blocks_for default t=256)
+
+layout(std430, binding = 0) readonly buffer QF { float v[]; } bq;   // [T][24][512], UNSPLIT query
+layout(std430, binding = 1) buffer Q { float v[]; } bq_out;         // [T][24][256], dense
+
+layout(push_constant) uniform PC { uint T; } pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.T * 24u * 256u) return;
+    const uint t = i / (24u * 256u);
+    const uint h = (i / 256u) % 24u;
+    const uint d = i % 256u;
+    // The FIRST half: +d, not +256+d.  gate_attn takes the other half.
+    bq_out.v[i] = bq.v[t * 24u * 512u + h * 512u + d];
+}

@@ -1,0 +1,58 @@
+// vulkan/src/pack/kernels/moe_combine.comp — strata::prefill::moe_combine: the routed experts' weighted
+// sum plus the shared expert's gated contribution.
+//
+// Line-by-line translation of src/prefill/kernels.cu:1941 moe_combine_kernel with its launcher at :2723.
+// This is the SCALAR arm; the launcher prefers a float4 twin (moe_combine4_kernel, :1960) when Dm/shared/bo
+// are 16-byte aligned, and the source comment at :1958 states the two are BITWISE EQUAL — same per-element
+// expression, same k order.  Porting the scalar arm covers both, since the twin is a vectorisation of it.
+//
+//   const int64_t i = blockIdx.x*blockDim.x + threadIdx.x;  if (i >= T*N) return;
+//       -> one index per thread over T*N elements, exact grid (blocks_for(T*N)), no cap, no stride loop.
+//   t = i/N, d = i%N
+//       -> (token, column).  N is HARDCODED as 2560 — Flash-Next's n_embd.  Qwen4-35B-A3B uses 2048, so
+//          this kernel does not fit that model's width; ported verbatim rather than retuned, and recorded
+//          here so the mismatch is visible rather than discovered later.
+//   for (k = 0..9) { r = slot[t*10 + k]; v = row_sd ? Dm[r*N+d]*row_sd[r] : Dm[r*N+d]; s = fmaf(w[t*10+k], v, s); }
+//       -> K=10 is hardcoded too (Flash-Next's expert_used_count; Qwen4 uses 8).  The accumulation is an
+//          FMA CHAIN in k order — fmaf(w, v, s), not w*v + s.  That order is part of the fp contract: a
+//          different fold changes the last bits, so the parity band absorbs it rather than demanding exactness.
+//       -> row_sd is OPTIONAL: when present each expert row carries its own scale (NVFP4 in MMQ), applied
+//          before the weighted sum.  Bound as X with has_row_sd = 0 when null, the dummy-binding rule.
+//   bo[i] = s + shared[i] * sigm(sg[t])
+//       -> the shared expert's contribution, gated by a sigmoid over the token's gate scalar.  sigm uses
+//          __expf (:43), CUDA's FAST intrinsic; GLSL's exp() is accurate, so the band absorbs that too.
+#version 450
+
+layout(local_size_x = 256) in;   // the CUDA launcher's fixed block size (blocks_for default t=256)
+
+layout(std430, binding = 0) readonly buffer DM { float v[]; } bd;    // expert rows [src_rows][N]
+layout(std430, binding = 1) readonly buffer SLOT { int v[]; } bs;    // [T][10] slot indices
+layout(std430, binding = 2) readonly buffer W { float v[]; } bw;     // [T][10] routing weights
+layout(std430, binding = 3) readonly buffer SHARED { float v[]; } bsh;
+layout(std430, binding = 4) readonly buffer SG { float v[]; } bsg;   // [T] shared gate scalars
+layout(std430, binding = 5) buffer BO { float v[]; } bo_out;         // [T][N] output
+layout(std430, binding = 6) readonly buffer RSD { float v[]; } brs;  // optional per-row scales
+
+layout(push_constant) uniform PC {
+    uint T;          // tokens
+    uint N;          // columns (the launcher passes 2560, as CUDA's constant)
+    uint has_row_sd; // whether binding 6 holds real scales
+} pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.T * pc.N) return;
+    const uint t = i / pc.N;
+    const uint d = i % pc.N;
+
+    float s = 0.0;
+    // The k order and the FMA chain are part of the contract: fmaf(w, v, s), accumulated in order.
+    for (uint k = 0u; k < 10u; ++k) {
+        const int r = bs.v[t * 10u + k];
+        float v = bd.v[uint(r) * pc.N + d];
+        if (pc.has_row_sd != 0u) v = v * brs.v[uint(r)];
+        s = fma(bw.v[t * 10u + k], v, s);
+    }
+    const float g = 1.0 / (1.0 + exp(-bsg.v[t]));
+    bo_out.v[i] = s + bsh.v[i] * g;
+}

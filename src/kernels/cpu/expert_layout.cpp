@@ -435,7 +435,23 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             return false;
         }
         NativeFmt f;
-        if (!native_fmt((int) gt, (int) dt, H, FF, f, err)) return false;
+        // The compiled H/FF are Flash-Next's (2560/640).  A pack for another geometry -- Qwen4-35B-A3B is
+        // 2048/512 -- would be refused by native_fmt's whole-block check even though the blob size its own
+        // file records is right.  Solve the geometry from that blob instead of assuming the compiled pair.
+        if (!native_fmt((int) gt, (int) dt, H, FF, f, err)) {
+            bool solved = false;
+            for (int64_t cand_ff = 256; cand_ff <= 4096 && !solved; cand_ff += 256)
+                for (int64_t cand_h = 256; cand_h <= 8192 && !solved; cand_h += 256) {
+                    NativeFmt probe;
+                    std::string ignore;
+                    if (native_fmt((int) gt, (int) dt, cand_h, cand_ff, probe, ignore) &&
+                        probe.bytes == (size_t) blob) {
+                        f = probe;
+                        solved = true;
+                    }
+                }
+            if (!solved) return false;
+        }
         if (f.bytes != blob) {
             err = "native_experts.txt: layer " + std::to_string(l) + " blob is " + std::to_string(blob) +
                   " B but its formats make " + std::to_string(f.bytes);

@@ -3229,7 +3229,29 @@ int main(int argc, char** argv) {
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
     // come from the model file) and runs its experts in verify windows only (--spec).
     {
-        const strata::core::ModelGeometry g0;
+        // The compiled geometry is Flash-Next's (48 layers, 512 experts).  A pack for another model records
+        // its own layer and expert counts in native_experts.txt; read them from the file rather than assuming.
+        strata::core::ModelGeometry g0;
+        {
+            std::ifstream ne(o.pack + "/native_experts.txt");
+            if (ne) {
+                std::string line;
+                int64_t max_layer = -1, experts = 0;
+                while (std::getline(ne, line)) {
+                    if (line.empty() || line[0] == '#') {
+                        const size_t at = line.find("(n_expert ");
+                        if (at != std::string::npos) experts = std::atoll(line.c_str() + at + 10);
+                        continue;
+                    }
+                    std::istringstream ss(line);
+                    long long l = -1; int gt = 0, dt = 0;
+                    unsigned long long off = 0, blob = 0;
+                    if ((ss >> l >> gt >> dt >> off >> blob) && l > max_layer) max_layer = l;
+                }
+                if (max_layer >= 0) g0.n_layers = max_layer + 1;
+                if (experts > 0) g0.n_expert = experts;
+            }
+        }
         if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;

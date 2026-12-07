@@ -39,6 +39,18 @@ HDRS = [os.path.join("include", "strata", "prefill", h)
 UNDEF_FILE = os.path.join(ROOT, "vulkan", "tools", "undefined-pack-symbols.txt")
 OUT = os.path.join(ROOT, "vulkan", "src", "pack", "stubs_gen.cpp")
 
+# Kernels ported to Vulkan under vulkan/src/pack/kernels/, with their launchers linked into
+# anystrata-pack-vk BEFORE this roster (the link-order rule).  A trap for one of these would be a
+# SECOND definition of the same symbol: static libraries are pulled in per-object, so listing both
+# makes the link fail with "multiple definition" rather than letting order decide — measured when the
+# first batch was linked.  gen_ik2_stubs.py carries the same set for the same reason; keep the two in
+# step.  Removing a name here re-traps it, which is how a ported kernel is backed out.
+PORTED = {"strata::prefill::rms_rows", "strata::prefill::to_f16", "strata::prefill::copy_i32",
+          "strata::prefill::round_f16", "strata::prefill::to_bf16", "strata::prefill::f16_to_f32_wide",
+          "strata::prefill::copy_f32_wide", "strata::prefill::sums_to_f16", "strata::prefill::gate_attn",
+          "strata::prefill::split_q", "strata::prefill::swiglu_pair", "strata::prefill::gather_rows16",
+          "strata::prefill::moe_combine"}
+
 CLANG = os.environ.get("CLANGXX", "clang++")
 INCLUDES = ["-I", os.path.join(ROOT, "vulkan", "include", "strata", "vulkan_compat"),
             "-I", os.path.join(ROOT, "vulkan", "include"),
@@ -140,7 +152,7 @@ def main():
                    "set_act_f16", "set_f16_range", "f16_range_read"}
     pack = [d for d in all_decls
             if d["qual"].startswith("strata::prefill::") and "type" in d
-            and d["qual"] not in defined
+            and d["qual"] not in defined and d["qual"] not in PORTED
             and d["qual"].split("::")[-1] not in HEADER_HOST
             and (not want or d["qual"] in want or ("::".join(d["qual"].split("::")[:3]) in want))]
     # unique on qualified name
