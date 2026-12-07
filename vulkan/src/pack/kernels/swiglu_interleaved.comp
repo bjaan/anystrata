@@ -1,0 +1,87 @@
+// vulkan/src/pack/kernels/swiglu_interleaved.comp — strata::prefill::swiglu_interleaved: SwiGLU over an
+// INTERLEAVED gate/up buffer, written as saturating f16.
+//
+// Line-by-line translation of src/prefill/kernels.cu:1919 swiglu_il_kernel with its launcher at :2580.
+// This is swiglu_pair.comp's sibling and the difference is the LAYOUT of the input:
+//
+//   swiglu_pair takes TWO buffers (g and u), each [n][640].
+//   THIS takes ONE buffer `gu` where gate and up are INTERLEAVED per element: [r][2k] is the gate and
+//   [r][2k+1] is the up, so a row is 1280 floats holding 640 pairs.
+//
+//   const int64_t i = blockIdx.x*blockDim.x + threadIdx.x;  if (i >= n*640) return;
+//       -> one index per thread over n*640 OUTPUT elements, exact grid (blocks_for(n*640)), no cap.
+//          Note the guard is on n*640 — the OUTPUT count — while the input row is 1280 wide.
+//   r = i/640, k = i%640
+//       -> (row, pair index within the row).
+//   g = gu[r*1280 + 2*k], u = gu[r*1280 + 2*k + 1]
+//       -> THE INTERLEAVE.  Reading [r*1280 + k] and [r*1280 + 640 + k] instead would take the first half
+//          as gate and the second as up — a plausible pairing from real data, and wrong.  The test makes
+//          the two halves differ by a known factor so that fails loudly rather than plausibly.
+//   h16[i] = hf_sat(g / (1 + __expf(-g)) * u)
+//       -> SiLU(gate) * up, then SATURATING f16 (hf_sat, :62): clamp to +-65504 before converting, with
+//          NaN preserved rather than clamped.  Same rule sums_to_f16 and swiglu_pair port; see those .comp
+//          files for the measured detail on why the NaN branch cannot route through the plain encoder.
+//   __expf is CUDA's FAST intrinsic (:43); GLSL has no fast-exp and exp() is accurate, so the band absorbs
+//   that last-bit difference rather than demanding exactness.
+//
+// 640 is HARDCODED — Flash-Next's expert_feed_forward_length.  Qwen4-35B-A3B uses 512, so this kernel does
+// not fit that model's width; ported verbatim rather than retuned, and recorded here so the mismatch is
+// visible rather than discovered later.  swiglu_pair carries the same constant for the same reason.
+#version 450
+
+layout(local_size_x = 256) in;   // the CUDA launcher's fixed block size (blocks_for default t=256)
+
+layout(std430, binding = 0) readonly buffer GU { float v[]; } bg;    // [n][1280]: gate at 2k, up at 2k+1
+layout(std430, binding = 1) buffer H16 { uint v[]; } bh;             // f16 images, low 16 bits
+
+layout(push_constant) uniform PC { uint n; } pc;   // ROWS; the kernel covers n*640 elements
+
+// f32 -> f16 bits, round-to-nearest-even.  A NaN is exponent-field 0xFF with a nonzero mantissa and
+// becomes 0x7E00; anything past the range overflows to infinity (0x7C00).  Testing "man != 0" alone would
+// misread an overflowing finite value as a NaN — measured against __float2half_rn.
+uint f16_rn_bits(float f) {
+    const uint b = floatBitsToUint(f);
+    const uint sign = (b >> 16u) & 0x8000u;
+    int exp = int((b >> 23u) & 0xFFu) - 127 + 15;
+    uint man = b & 0x7FFFFFu;
+    if (((b >> 23u) & 0xFFu) == 0xFFu && man != 0u) return sign | 0x7E00u;   // NaN
+    if (exp >= 31) return sign | 0x7C00u;                                     // overflow -> infinity
+    if (exp <= 0) {
+        man |= 0x800000u;
+        const uint sh = uint(1 - exp) + 13u;
+        uint h = (sh >= 32u) ? 0u : (man >> sh);
+        const uint rem = (sh >= 32u) ? 0u : (man & ((1u << sh) - 1u));
+        if (sh < 32u && (rem > (1u << (sh - 1u)) || (rem == (1u << (sh - 1u)) && (h & 1u) != 0u))) h++;
+        return sign | h;
+    }
+    uint hman = man >> 13u;
+    uint rem = man & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hman & 1u) != 0u)) {
+        hman++;
+        if (hman == 0x400u) { hman = 0u; exp++; if (exp >= 31) return sign | 0x7C00u; }
+    }
+    return sign | (uint(exp) << 10u) | hman;
+}
+
+// hf_sat: clamp to +-65504 then convert, EXCEPT NaN which passes through untouched.
+uint hf_sat_bits(float f) {
+    if (isnan(f)) {
+        const uint b = floatBitsToUint(f);
+        return ((b >> 16u) & 0x8000u) | 0x7E00u;   // keep the sign and a quiet-NaN mantissa
+    }
+    return f16_rn_bits(clamp(f, -65504.0, 65504.0));
+}
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n * 640u) return;
+    const uint r = i / 640u;   // row
+    const uint k = i % 640u;   // pair index within the row
+
+    // THE INTERLEAVE: gate at 2k, up at 2k+1 — not two halves of the row.
+    const float g = bg.v[r * 1280u + 2u * k];
+    const float u = bg.v[r * 1280u + 2u * k + 1u];
+
+    // SiLU(gate) * up, written as the CUDA source writes it: g / (1 + exp(-g)).
+    bh.v[i] = hf_sat_bits(g / (1.0 + exp(-g)) * u);
+}

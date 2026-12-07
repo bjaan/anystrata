@@ -377,6 +377,10 @@ strata_vk_kernel(gr_mix SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COM
 strata_vk_kernel(gr_broadcast SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_broadcast.comp LAUNCHER src/pack/kernels/gr_broadcast_vk.cpp)
 strata_vk_kernel(gr_write SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_write.comp LAUNCHER src/pack/kernels/gr_write_vk.cpp)
 strata_vk_kernel(gr_norm_rs SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_norm_rs.comp LAUNCHER src/pack/kernels/gr_norm_rs_vk.cpp)
+strata_vk_kernel(swiglu_interleaved SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP swiglu_interleaved.comp LAUNCHER src/pack/kernels/swiglu_interleaved_vk.cpp)
+# Phase 7.1: swiglu_interleaved (kernels.cu:1919) — SwiGLU over an INTERLEAVED gate/up buffer [n][1280]
+# (gate at 2k, up at 2k+1), where swiglu_pair takes two separate [n][640] buffers.  Saturating f16 via
+# hf_sat.  The 640 is Flash-Next's n_ff; Qwen4 uses 512.
 
 # Phase 7.1: route (kernels.cu:1855) — the MoE router's top-k selection, ONE WARP PER TOKEN.  TWO template
 # arms as CUDA has them: REG=16 for 512 experts, REG=8 for 256 (Qwen4's count).  Built the rms_norm way —
@@ -1178,7 +1182,8 @@ set(VK_PACK_PORTED_KERNELS
   strata_vk_kernel_gr_broadcast
   strata_vk_kernel_gr_write
   strata_vk_kernel_gr_norm_rs
-  strata_vk_kernel_route)
+  strata_vk_kernel_route
+  strata_vk_kernel_swiglu_interleaved)
 target_link_libraries(anystrata-pack-vk PRIVATE
   ${VK_PACK_PORTED_KERNELS}
   strata_vk_pack_gemm
@@ -1499,6 +1504,14 @@ target_include_directories(pack_route_vk_parity PRIVATE ${STRATA_ROOT}/include $
 # undefined reference.  Same class as rope needing it for rope_table_for().
 target_link_libraries(pack_route_vk_parity PRIVATE strata_vk_kernel_route strata_vk_runtime strata_vk_compat strata_vk_stubs)
 add_test(NAME pack_route_vk_parity COMMAND pack_route_vk_parity)
+
+# Phase 7.1: swiglu_interleaved — the two halves differ by a KNOWN factor so a half-split read (first half
+# gate, second half up) fails loudly rather than plausibly.  Images allow one ulp: they are quantised from a
+# product that already differs by a last bit (__expf versus exp()).
+add_executable(pack_swiglu_interleaved_vk_parity src/tests/pack_swiglu_interleaved_vk_parity.cpp)
+target_include_directories(pack_swiglu_interleaved_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(pack_swiglu_interleaved_vk_parity PRIVATE strata_vk_kernel_swiglu_interleaved strata_vk_runtime strata_vk_compat)
+add_test(NAME pack_swiglu_interleaved_vk_parity COMMAND pack_swiglu_interleaved_vk_parity)
 
 add_executable(ik2_conv4_vk_parity src/tests/ik2_conv4_vk_parity.cpp)
 target_include_directories(ik2_conv4_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
