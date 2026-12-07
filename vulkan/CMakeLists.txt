@@ -366,6 +366,10 @@ strata_vk_kernel(gather_rows16 SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kern
 # the scalar arm covers both.  N=2560 and K=10 are Flash-Next's; Qwen4 uses 2048 and 8 — ported verbatim.
 strata_vk_kernel(moe_combine SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP moe_combine.comp LAUNCHER src/pack/kernels/moe_combine_vk.cpp)
 strata_vk_kernel(rope SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP rope.comp LAUNCHER src/pack/kernels/rope_vk.cpp)
+strata_vk_kernel(gdn_gates SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gdn_gates.comp LAUNCHER src/pack/kernels/gdn_gates_vk.cpp)
+# Phase 7.1: gdn_gates (kernels.cu:313) — the gated delta net's decay gate and beta.  Softplus with the
+# LINEAR branch above 20 (dropping it would overflow, not merely lose precision); beta is a sigmoid over
+# `ab`'s SECOND half.  HV=48 is Flash-Next's value-head count hardcoded in CUDA; Qwen4 uses 32.
 # Phase 7.1: rope (kernels.cu:2004) — the rotary position embedding, IN PLACE.  ONE BLOCK PER
 # (token, head) row with 32 threads (a warp, one thread per frequency pair), so the grid is T*heads
 # rather than an element count.  Two sources of (cos,sin): a precomputed table when usable, else the
@@ -1110,7 +1114,8 @@ set(VK_PACK_PORTED_KERNELS
   strata_vk_kernel_swiglu_pair
   strata_vk_kernel_gather_rows16
   strata_vk_kernel_moe_combine
-  strata_vk_kernel_rope)
+  strata_vk_kernel_rope
+  strata_vk_kernel_gdn_gates)
 target_link_libraries(anystrata-pack-vk PRIVATE
   ${VK_PACK_PORTED_KERNELS}
   strata_vk_pack_gemm
@@ -1354,6 +1359,14 @@ target_include_directories(pack_rope_vk_parity PRIVATE ${STRATA_ROOT}/include ${
 # CUDA's opt-in rule, so the analytic path runs in these cases.
 target_link_libraries(pack_rope_vk_parity PRIVATE strata_vk_kernel_rope strata_vk_runtime strata_vk_compat strata_vk_stubs)
 add_test(NAME pack_rope_vk_parity COMMAND pack_rope_vk_parity)
+
+# Phase 7.1: gdn_gates — the softplus LINEAR branch above v=20 is checked explicitly (dropping it
+# overflows rather than losing precision), and the log1p tail at very negative v, which a naive
+# log(1+exp(v)) port FAILS.  Both halves of `ab` differing by a known factor catches reading one twice.
+add_executable(pack_gdn_gates_vk_parity src/tests/pack_gdn_gates_vk_parity.cpp)
+target_include_directories(pack_gdn_gates_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(pack_gdn_gates_vk_parity PRIVATE strata_vk_kernel_gdn_gates strata_vk_runtime strata_vk_compat)
+add_test(NAME pack_gdn_gates_vk_parity COMMAND pack_gdn_gates_vk_parity)
 
 add_executable(ik2_conv4_vk_parity src/tests/ik2_conv4_vk_parity.cpp)
 target_include_directories(ik2_conv4_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)

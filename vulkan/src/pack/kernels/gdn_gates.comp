@@ -1,0 +1,55 @@
+// vulkan/src/pack/kernels/gdn_gates.comp — strata::prefill::gdn_gates: the gated delta net's per-token
+// decay gate and beta, from the raw projection and the two learned offsets.
+//
+// Line-by-line translation of src/prefill/kernels.cu:313 gdn_gates_kernel with its launcher at :2452:
+//
+//   const int64_t i = blockIdx.x*blockDim.x + threadIdx.x;  if (i >= T*HV) return;
+//       -> one index per thread over T*HV, exact grid (blocks_for(T*HV)), no cap, no stride loop.
+//   t = i/HV, h = i%HV
+//       -> (token, value head).  HV is HARDCODED as 48 — Flash-Next's value-head count.  Qwen4-35B-A3B
+//          uses 32, so this kernel does not fit that model's width; ported verbatim rather than retuned,
+//          and recorded here so the mismatch is visible rather than discovered later.
+//   v = ab[t*2*HV + h] + dt[h]
+//       -> `ab` holds BOTH halves interleaved per token: the gate's raw value at [t][h] and beta's at
+//          [t][HV+h].  dt is a PER-HEAD bias (indexed by h alone, not by t).
+//   gate[i] = (v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h]
+//       -> softplus with the LINEAR branch above 20, which is how ggml/CUDA avoids exp() overflowing on
+//          a large v: past that point log(1+e^v) == v to float precision.  Dropping the branch would
+//          overflow instead of merely losing precision.  ssm_a is a per-head scale.
+//   beta[i] = sigm(ab[t*2*HV + HV + h])
+//       -> the sigmoid over the SECOND half, where sigm uses __expf (:43) — CUDA's FAST intrinsic, not
+//          the accurate expf.  GLSL has no fast-exp; exp() is accurate, so the band absorbs that.
+//
+// log1pf: GLSL has no log1p.  For v <= 20 the argument e^v ranges from ~0 to ~4.85e8, and log(1+x)
+// loses precision for small x — which is exactly where log1p exists.  Computing log(1+exp(v)) directly
+// would be wrong near v very negative (log1p(-inf-ish) must stay ~e^v, not round to 0), so the parity
+// test covers that range explicitly rather than assuming the band absorbs it.
+#version 450
+
+layout(local_size_x = 256) in;   // the CUDA launcher's fixed block size (blocks_for default t=256)
+
+layout(std430, binding = 0) readonly buffer AB { float v[]; } ba;    // [T][2*HV]: gate half then beta half
+layout(std430, binding = 1) readonly buffer DT { float v[]; } bd;    // [HV] per-head bias
+layout(std430, binding = 2) readonly buffer SSMA { float v[]; } bs;  // [HV] per-head scale
+layout(std430, binding = 3) buffer GATE { float v[]; } bg;           // [T][HV]
+layout(std430, binding = 4) buffer BETA { float v[]; } bb;           // [T][HV]
+
+layout(push_constant) uniform PC {
+    uint T;   // tokens
+    uint HV;  // value heads (the launcher passes 48, as CUDA's constant)
+} pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.T * pc.HV) return;
+    const uint t = i / pc.HV;
+    const uint h = i % pc.HV;
+
+    const float v = ba.v[t * 2u * pc.HV + h] + bd.v[h];
+    // Softplus with the linear branch above 20: past that, log(1+e^v) == v to float precision, and
+    // computing it directly would overflow instead of merely losing precision.
+    const float sp = (v > 20.0f) ? v : log(1.0 + exp(v));
+    bg.v[i] = sp * bs.v[h];
+
+    bb.v[i] = 1.0 / (1.0 + exp(-ba.v[t * 2u * pc.HV + pc.HV + h]));
+}
