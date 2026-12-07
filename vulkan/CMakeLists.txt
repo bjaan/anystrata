@@ -374,6 +374,10 @@ strata_vk_kernel(gdn_conv SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels C
 strata_vk_kernel(gr_silu SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_silu.comp LAUNCHER src/pack/kernels/gr_silu_vk.cpp)
 strata_vk_kernel(gr_norm SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_norm.comp LAUNCHER src/pack/kernels/gr_norm_vk.cpp)
 strata_vk_kernel(gr_mix SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_mix.comp LAUNCHER src/pack/kernels/gr_mix_vk.cpp)
+strata_vk_kernel(gr_broadcast SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_broadcast.comp LAUNCHER src/pack/kernels/gr_broadcast_vk.cpp)
+# Phase 7.1: gr_broadcast (kernels.cu:305) — copy each token's N-wide row into all HC stream slots.  The
+# two divisors DIFFER on purpose: t = i/D (destination stride) but d = i%N (source width), so d wraps and
+# streams 1..HC-1 read the same e columns as stream 0.  That wrap IS the broadcast.
 # Phase 7.1: gr_mix (kernels.cu:277) — combine the HC gated streams into one mixed row.  THREE optional
 # outputs, each independently null in CUDA: mixed16 (BF16 image), mixed_h (FP16 via hf(), a DIFFERENT
 # encoder), mixed16_lo (the residual from the BF16 image).  `gated` shares xn's [T][D] layout.
@@ -1140,7 +1144,8 @@ set(VK_PACK_PORTED_KERNELS
   strata_vk_kernel_gdn_conv
   strata_vk_kernel_gr_silu
   strata_vk_kernel_gr_norm
-  strata_vk_kernel_gr_mix)
+  strata_vk_kernel_gr_mix
+  strata_vk_kernel_gr_broadcast)
 target_link_libraries(anystrata-pack-vk PRIVATE
   ${VK_PACK_PORTED_KERNELS}
   strata_vk_pack_gemm
@@ -1425,6 +1430,14 @@ add_executable(pack_gr_mix_vk_parity src/tests/pack_gr_mix_vk_parity.cpp)
 target_include_directories(pack_gr_mix_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(pack_gr_mix_vk_parity PRIVATE strata_vk_kernel_gr_mix strata_vk_runtime strata_vk_compat)
 add_test(NAME pack_gr_mix_vk_parity COMMAND pack_gr_mix_vk_parity)
+
+# Phase 7.1: gr_broadcast is EXACT — a pure copy with no arithmetic.  The mixed divisors are the point:
+# t = i/D (destination stride) but d = i%N (source width), so d wraps and every stream repeats the row.
+# The source is filled so each token's row is DISTINCT, which makes a per-stream copy visibly wrong.
+add_executable(pack_gr_broadcast_vk_parity src/tests/pack_gr_broadcast_vk_parity.cpp)
+target_include_directories(pack_gr_broadcast_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(pack_gr_broadcast_vk_parity PRIVATE strata_vk_kernel_gr_broadcast strata_vk_runtime strata_vk_compat)
+add_test(NAME pack_gr_broadcast_vk_parity COMMAND pack_gr_broadcast_vk_parity)
 
 add_executable(ik2_conv4_vk_parity src/tests/ik2_conv4_vk_parity.cpp)
 target_include_directories(ik2_conv4_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
