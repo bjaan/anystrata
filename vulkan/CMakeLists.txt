@@ -371,6 +371,10 @@ strata_vk_kernel(rope SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP 
 # rejects a second custom rule for the same output.  Different kernels, unrelated contracts.
 strata_vk_kernel(prefill_gdn_gates SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP prefill_gdn_gates.comp LAUNCHER src/pack/kernels/prefill_gdn_gates_vk.cpp)
 strata_vk_kernel(gdn_conv SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gdn_conv.comp LAUNCHER src/pack/kernels/gdn_conv_vk.cpp)
+strata_vk_kernel(gr_silu SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_silu.comp LAUNCHER src/pack/kernels/gr_silu_vk.cpp)
+# Phase 7.1: gr_silu (kernels.cu:267) — the hyper-connection's low-rank stream through SiLU, as a BF16
+# activation image plus its optional residual.  act16 is bf() on the CUDA path (the hf_sat() arm is HIP-only).
+# HC=4 and LR=320 are Flash-Next's constants; Qwen4 differs.  The /HC division is part of the contract.
 # Phase 7.1: gdn_conv (kernels.cu:324 conv + :410 l2 norm) — TWO LAUNCHES OF ONE SHADER selected by
 # pc.mode, because the conv writes h and the norm then rescales it; they cannot fuse without a barrier
 # across channels in different blocks.  The conv is STATEFUL: hist[c*3..] is input AND output, so a
@@ -1124,7 +1128,8 @@ set(VK_PACK_PORTED_KERNELS
   strata_vk_kernel_moe_combine
   strata_vk_kernel_rope
   strata_vk_kernel_prefill_gdn_gates
-  strata_vk_kernel_gdn_conv)
+  strata_vk_kernel_gdn_conv
+  strata_vk_kernel_gr_silu)
 target_link_libraries(anystrata-pack-vk PRIVATE
   ${VK_PACK_PORTED_KERNELS}
   strata_vk_pack_gemm
@@ -1384,6 +1389,14 @@ add_executable(pack_gdn_conv_vk_parity src/tests/pack_gdn_conv_vk_parity.cpp)
 target_include_directories(pack_gdn_conv_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(pack_gdn_conv_vk_parity PRIVATE strata_vk_kernel_gdn_conv strata_vk_runtime strata_vk_compat)
 add_test(NAME pack_gdn_conv_vk_parity COMMAND pack_gdn_conv_vk_parity)
+
+# Phase 7.1: gr_silu — BIT-EXACT on the image, and the hi+lo RECONSTRUCTION is checked as a property
+# (~1e-5 of the FP32 value, the source's own claim at kernels.cu:40-41).  The /HC division is part of
+# the contract: dropping it scales every value by 4 and still looks like a plausible activation.
+add_executable(pack_gr_silu_vk_parity src/tests/pack_gr_silu_vk_parity.cpp)
+target_include_directories(pack_gr_silu_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(pack_gr_silu_vk_parity PRIVATE strata_vk_kernel_gr_silu strata_vk_runtime strata_vk_compat)
+add_test(NAME pack_gr_silu_vk_parity COMMAND pack_gr_silu_vk_parity)
 
 add_executable(ik2_conv4_vk_parity src/tests/ik2_conv4_vk_parity.cpp)
 target_include_directories(ik2_conv4_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)

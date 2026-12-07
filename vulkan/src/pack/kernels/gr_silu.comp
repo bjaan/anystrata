@@ -1,0 +1,64 @@
+// vulkan/src/pack/kernels/gr_silu.comp — strata::prefill::gr_silu: the hyper-connection's low-rank
+// stream through SiLU, written as a 16-bit activation image plus its optional BF16 residual.
+//
+// Line-by-line translation of src/prefill/kernels.cu:267 gr_silu_kernel with its launcher at :2435:
+//
+//   const int64_t i = blockIdx.x*blockDim.x + threadIdx.x;  if (i >= n) return;
+//       -> one index per thread over n = T*LR, exact grid (blocks_for(T*LR)), no cap, no stride loop.
+//          LR is HARDCODED as 320 — Flash-Next's low-rank width.  Qwen4-35B-A3B uses a different one,
+//          so this does not fit that model; recorded here rather than retuned silently.
+//   const float x = lo[i] / (float) HC;
+//       -> HC is HARDCODED as 4 (kernels.cu:22): the hyper-connection's stream count.  The division by
+//          HC is part of the contract, not a normalisation choice — dropping it scales every value by 4.
+//   const float v = x / (1.0f + __expf(-x));
+//       -> SiLU.  __expf is CUDA's FAST intrinsic (:43); GLSL has no fast-exp and exp() is accurate, so
+//          the band absorbs that last-bit difference rather than demanding exactness.
+//   const uint16_t h = act16(v);   lo16[i] = h;
+//       -> act16 is a COMPILE-TIME choice on CUDA: the #else arm at :84 is `bf(f)`, and the flag-reading
+//          hf_sat() arm at :82 sits inside #if defined(__HIPCC__).  This ports the CUDA path, so
+//          act16 == bf — round-to-nearest-even on the truncated high half, NOT saturating.
+//   if (lo16_lo) lo16_lo[i] = bf_lo(v, h);
+//       -> bf(f - bitcast(hi << 16)) (:42): what the BF16 image left out of v, itself in BF16.  W.hi +
+//          W.lo carries ~16 mantissa bits (the source comment at :40-41), which is the point of the
+//          residual — so the test checks the RECONSTRUCTION, not merely that lo matches a reference.
+//
+// bf() can carry into the exponent when rounding up past an all-ones mantissa; boundary values are
+// covered so a port that masked the carry off would fail.
+#version 450
+
+layout(local_size_x = 256) in;   // the CUDA launcher's fixed block size (blocks_for default t=256)
+
+layout(std430, binding = 0) readonly buffer LO { float v[]; } bl;    // [T][LR] low-rank streams
+layout(std430, binding = 1) buffer LO16 { uint v[]; } bh;            // BF16 images, low 16 bits
+layout(std430, binding = 2) buffer LO16LO { uint v[]; } blo;         // residual images (X when unused)
+
+layout(push_constant) uniform PC {
+    uint n;        // T * LR
+    uint has_lo;   // whether binding 2 holds real output
+} pc;
+
+// bf() (kernels.cu:35): round-to-nearest-even on the truncated high half.  The +1 when the kept bit is
+// odd is what makes it RNE rather than truncation, and it can carry into the exponent — correctly.
+uint bf_bits(float f) {
+    uint u = floatBitsToUint(f);
+    u += 0x7FFFu + ((u >> 16u) & 1u);
+    return (u >> 16u) & 0xFFFFu;
+}
+
+float bf_to_f32(uint h) {   // the widening bf_lo needs: BF16 bits back to f32, exact
+    const uint u = h << 16u;
+    return uintBitsToFloat(u);
+}
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+
+    // HC = 4 (kernels.cu:22).  The division is part of the contract.
+    const float x = bl.v[i] / 4.0;
+    const float v = x / (1.0 + exp(-x));
+
+    const uint h = bf_bits(v);
+    bh.v[i] = h;
+    if (pc.has_lo != 0u) blo.v[i] = bf_bits(v - bf_to_f32(h));
+}
