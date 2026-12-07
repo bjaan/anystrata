@@ -375,6 +375,10 @@ strata_vk_kernel(gr_silu SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels CO
 strata_vk_kernel(gr_norm SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_norm.comp LAUNCHER src/pack/kernels/gr_norm_vk.cpp)
 strata_vk_kernel(gr_mix SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_mix.comp LAUNCHER src/pack/kernels/gr_mix_vk.cpp)
 strata_vk_kernel(gr_broadcast SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_broadcast.comp LAUNCHER src/pack/kernels/gr_broadcast_vk.cpp)
+strata_vk_kernel(gr_write SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_write.comp LAUNCHER src/pack/kernels/gr_write_vk.cpp)
+# Phase 7.1: gr_write (kernels.cu:298) — fold the block output into the residual stream, gated per
+# (token, stream).  IN PLACE via an FMA onto the EXISTING value, not an assignment.  THREE divisors:
+# t = i/D, c = (i%D)/N (the STREAM index), d = i%N.  inj_ld is a runtime parameter, not assumed to be D.
 # Phase 7.1: gr_broadcast (kernels.cu:305) — copy each token's N-wide row into all HC stream slots.  The
 # two divisors DIFFER on purpose: t = i/D (destination stride) but d = i%N (source width), so d wraps and
 # streams 1..HC-1 read the same e columns as stream 0.  That wrap IS the broadcast.
@@ -1145,7 +1149,8 @@ set(VK_PACK_PORTED_KERNELS
   strata_vk_kernel_gr_silu
   strata_vk_kernel_gr_norm
   strata_vk_kernel_gr_mix
-  strata_vk_kernel_gr_broadcast)
+  strata_vk_kernel_gr_broadcast
+  strata_vk_kernel_gr_write)
 target_link_libraries(anystrata-pack-vk PRIVATE
   ${VK_PACK_PORTED_KERNELS}
   strata_vk_pack_gemm
@@ -1438,6 +1443,14 @@ add_executable(pack_gr_broadcast_vk_parity src/tests/pack_gr_broadcast_vk_parity
 target_include_directories(pack_gr_broadcast_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(pack_gr_broadcast_vk_parity PRIVATE strata_vk_kernel_gr_broadcast strata_vk_runtime strata_vk_compat)
 add_test(NAME pack_gr_broadcast_vk_parity COMMAND pack_gr_broadcast_vk_parity)
+
+# Phase 7.1: gr_write — R starts NON-ZERO because the update is an FMA onto the EXISTING value; a zeroed
+# buffer would hide whether the port accumulates or assigns.  inj_ld is exercised at 1, HC and 8 to prove
+# the launcher passes the stride through rather than assuming it.  Absolute band (the moe_combine lesson).
+add_executable(pack_gr_write_vk_parity src/tests/pack_gr_write_vk_parity.cpp)
+target_include_directories(pack_gr_write_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(pack_gr_write_vk_parity PRIVATE strata_vk_kernel_gr_write strata_vk_runtime strata_vk_compat)
+add_test(NAME pack_gr_write_vk_parity COMMAND pack_gr_write_vk_parity)
 
 add_executable(ik2_conv4_vk_parity src/tests/ik2_conv4_vk_parity.cpp)
 target_include_directories(ik2_conv4_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)

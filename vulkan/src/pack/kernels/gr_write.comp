@@ -1,0 +1,56 @@
+// vulkan/src/pack/kernels/gr_write.comp — strata::prefill::gr_write: fold the block output into the
+// hyper-connection's residual stream, gated per (token, stream).
+//
+// Line-by-line translation of src/prefill/kernels.cu:298 gr_write_kernel with its launcher at :2444:
+//
+//   const int64_t i = blockIdx.x*blockDim.x + threadIdx.x;  if (i >= T*D) return;
+//       -> one index per thread over T*D, exact grid (blocks_for(T*D)), no cap, no stride loop.
+//   const int64_t t = i / D, c = (i % D) / N, d = i % N;
+//       -> THREE divisors, and c is the one that matters: it is the STREAM index — which of the HC slots
+//          this element belongs to.  t comes from D (the row stride), c from the quotient of i%D by N, and
+//          d from N.  A port that dropped c would gate every stream with the same scalar.
+//   R[i] = fmaf(bo[t*N + d], 2.0f * sigm(inj[t*inj_ld + c] / (float) HC), R[i]);
+//       -> IN PLACE: R is both read and written, and the update is an FMA onto the EXISTING value rather
+//          than an assignment.  A port that assigned instead of accumulating would discard whatever the
+//          residual already held — plausible numbers on a zeroed buffer, wrong on a real one.
+//       -> The gate is 2*sigmoid(inj/HC): the factor 2 and the /HC are both part of the contract.
+//       -> inj_ld is a RUNTIME parameter, not D.  Both callers (prefill.cpp:4534 and :4565) pass HC = 4,
+//          so `inj` is [T][HC] — one scalar per (token, stream).  Assuming it were D would read the wrong
+//          elements; it stays a parameter here for that reason.
+//
+// sigm uses __expf (:43), CUDA's FAST intrinsic; GLSL has no fast-exp and exp() is accurate, so the band
+// absorbs that last-bit difference rather than demanding exactness.
+//
+// N = 2560, HC = 4 and D = N*HC are Flash-Next's constants (kernels.cu:22); Qwen4-35B-A3B differs, so this
+// does not fit that model — recorded here rather than retuned silently.
+#version 450
+
+layout(local_size_x = 256) in;   // the CUDA launcher's fixed block size (blocks_for default t=256)
+
+layout(std430, binding = 0) buffer R { float v[]; } br;      // [T][D] residual: READ and WRITTEN
+layout(std430, binding = 1) readonly buffer BO { float v[]; } bo_b;   // [T][N] the block output
+layout(std430, binding = 2) readonly buffer INJ { float v[]; } bi;    // [T][inj_ld] per-(token,stream) gates
+
+layout(push_constant) uniform PC {
+    uint T;         // tokens
+    uint N;         // columns per token (the launcher passes 2560, as CUDA's constant)
+    uint D;         // residual row stride = N*HC (10240)
+    uint HC;        // hyper-connection streams (4)
+    uint inj_ld;    // `inj`'s row stride — a RUNTIME parameter, not necessarily D
+} pc;
+
+// sigm (:43): CUDA's FAST intrinsic __expf.  GLSL has no fast-exp and exp() is accurate.
+float sigm(float x) { return 1.0 / (1.0 + exp(-x)); }
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.T * pc.D) return;
+    // Three divisors: t from the row stride, c (the STREAM) from the quotient, d from the column width.
+    const uint t = i / pc.D;
+    const uint c = (i % pc.D) / pc.N;
+    const uint d = i % pc.N;
+
+    // IN PLACE, and an FMA onto the EXISTING value — not an assignment.
+    const float gate = 2.0 * sigm(bi.v[t * pc.inj_ld + c] / float(pc.HC));
+    br.v[i] = fma(bo_b.v[t * pc.N + d], gate, br.v[i]);
+}
