@@ -1,0 +1,106 @@
+// vulkan/src/pack/kernels/rope.comp — strata::prefill::rope: the rotary position embedding, applied
+// in place to one (token, head) row at a time.
+//
+// Line-by-line translation of src/prefill/kernels.cu:2004 rope_kernel with its launcher at :2754.
+// This is the first kernel here whose work is SPLIT ACROSS A WARP rather than one element per thread:
+//
+//   const int64_t row = blockIdx.x;      // t * heads + h
+//   const int pair = threadIdx.x;        // 0..31
+//       -> ONE BLOCK PER (token, head) ROW, 32 threads — a warp, one thread per frequency pair.
+//          dim is 64 and each pair covers two elements 32 apart, so 32 threads cover the whole row.
+//   p = x + t*ld + h*dim                 // the row's base, at stride `ld` not `heads*dim`
+//
+// TWO SOURCES OF (cos, sin), and the table wins when it is usable:
+//   1. rope_tab_cs(rt, pos, pair, c, s) — a precomputed cos/sin table, 32 entries per position.
+//      Returns false when there is no table OR the position lies past it (p < 0 || p >= max_pos),
+//      and then the analytic path runs.  That fallback is not an error: it is how a position beyond
+//      the table's extent still gets rotated.
+//   2. The analytic path — theta_extrap = mrope_pos(...) * powf(theta_scale, pair), then
+//      rope_scaled_angle(...).  This is pinned ggml arithmetic (rope_scaling.hpp:148): freq_scale
+//      applied first, the yarn ramp mixed in only when ext_factor != 0, and mscale's log term
+//      applied ONLY on that correcting branch.  Getting the conditional wrong would change every
+//      corrected position while leaving uncorrected ones right.
+//
+// mrope_pos (mrope.hpp:51): tab ? tab[pos*3 + pair%3] : pos.  The %3 is the M-RoPE sector mapping —
+// for pairs 0..31 all three bounds hold, so it reduces to pair % 3.  When mtab is null the position
+// passes through unchanged (plain RoPE).
+//
+// The rotation itself is the standard half-split form: (a,b) -> (a*c - b*s, a*s + b*c), with b at
+// pair+32.  It is IN PLACE, so the parity test must give each thread's inputs before any write lands;
+// CUDA has the same property within a warp and relies on it.
+#version 450
+
+layout(local_size_x = 32) in;   // ONE WARP per row: threadIdx.x is the pair index (kernels.cu:2009)
+
+layout(std430, binding = 0) buffer X { float v[]; } bx;      // rotated in place
+layout(std430, binding = 1) readonly buffer MTAB { int v[]; } bm;   // M-RoPE positions [pos][3], may be absent
+
+layout(push_constant) uniform PC {
+    uint heads;       // attention heads per token
+    uint dim;         // row width (64 here: 32 pairs x 2)
+    uint ld;          // row stride in floats — NOT heads*dim when rows are padded
+    uint pos0;        // the prompt's starting position
+    float theta_scale;
+    float freq_scale;
+    float corr_low;
+    float corr_high;
+    float ext_factor;
+    float mscale;
+    uint has_mtab;    // whether binding 1 holds real positions
+    uint has_tab;     // whether a cos/sin table is usable (binding 2/3)
+    uint tab_max_pos;
+} pc;
+
+// A precomputed cos/sin table, when one was registered.  Bound as X when absent.
+layout(std430, binding = 2) readonly buffer TAB_COS { float v[]; } btc;
+layout(std430, binding = 3) readonly buffer TAB_SIN { float v[]; } bts;
+
+// mrope.hpp:51 — the M-RoPE sector position.  pair % 3 for pairs 0..31 (all three bounds hold).
+uint mrope_pos(uint pos, uint pair) {
+    return pc.has_mtab != 0u ? uint(bm.v[pos * 3u + pair % 3u]) : pos;
+}
+
+// rope_scaling.hpp:135 — `1 - clamp(y, 0, 1)` with y = (pair - low) / max(0.001, high - low).
+// The 0.001 floor is ggml's, kept verbatim: corr_dims can produce low == high.
+float rope_yarn_ramp(float low, float high, uint pair) {
+    const float y = (float(pair) - low) / (high - low > 0.001 ? high - low : 0.001);
+    const float clamped = y < 0.0 ? 0.0 : (y > 1.0 ? 1.0 : y);
+    return 1.0 - clamped;
+}
+
+// rope_scaling.hpp:148 — the analytic angle, pinned ggml arithmetic.  The yarn ramp is mixed in only
+// when ext_factor != 0, and mscale's log term ONLY on that correcting branch.
+void rope_scaled_angle(float theta_extrap, out float cos_out, out float sin_out) {
+    float theta = pc.freq_scale * theta_extrap;
+    float mscale = pc.mscale;
+    if (pc.ext_factor != 0.0) {
+        const float ramp_mix = rope_yarn_ramp(pc.corr_low, pc.corr_high, gl_LocalInvocationID.x) * pc.ext_factor;
+        theta = theta * (1.0 - ramp_mix) + theta_extrap * ramp_mix;
+        mscale *= 1.0 + 0.1 * log(1.0 / pc.freq_scale);
+    }
+    cos_out = cos(theta) * mscale;
+    sin_out = sin(theta) * mscale;
+}
+
+void main() {
+    const uint row = gl_WorkGroupID.x;              // t * heads + h
+    const uint pair = gl_LocalInvocationID.x;       // 0..31, one warp covers the row
+    const uint t = row / pc.heads, h = row % pc.heads;
+    const uint base = t * pc.ld + h * pc.dim;
+
+    float c, s;
+    // The table path first; it declines when absent or when the position is past its extent.
+    const uint pos = mrope_pos(pc.pos0 + t, pair);
+    if (pc.has_tab != 0u && pos < pc.tab_max_pos) {
+        c = btc.v[pos * 32u + pair];
+        s = bts.v[pos * 32u + pair];
+    } else {
+        const float theta_extrap = float(pos) * pow(pc.theta_scale, float(pair));
+        rope_scaled_angle(theta_extrap, c, s);
+    }
+
+    const float a = bx.v[base + pair];
+    const float b = bx.v[base + pair + 32u];
+    bx.v[base + pair] = a * c - b * s;
+    bx.v[base + pair + 32u] = a * s + b * c;
+}

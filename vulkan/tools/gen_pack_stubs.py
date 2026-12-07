@@ -49,7 +49,7 @@ PORTED = {"strata::prefill::rms_rows", "strata::prefill::to_f16", "strata::prefi
           "strata::prefill::round_f16", "strata::prefill::to_bf16", "strata::prefill::f16_to_f32_wide",
           "strata::prefill::copy_f32_wide", "strata::prefill::sums_to_f16", "strata::prefill::gate_attn",
           "strata::prefill::split_q", "strata::prefill::swiglu_pair", "strata::prefill::gather_rows16",
-          "strata::prefill::moe_combine"}
+          "strata::prefill::moe_combine", "strata::prefill::rope"}
 
 CLANG = os.environ.get("CLANGXX", "clang++")
 INCLUDES = ["-I", os.path.join(ROOT, "vulkan", "include", "strata", "vulkan_compat"),

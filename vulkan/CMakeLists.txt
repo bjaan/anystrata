@@ -365,6 +365,12 @@ strata_vk_kernel(gather_rows16 SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kern
 # gated contribution.  CUDA prefers a float4 twin when aligned and states the two are BITWISE EQUAL, so
 # the scalar arm covers both.  N=2560 and K=10 are Flash-Next's; Qwen4 uses 2048 and 8 — ported verbatim.
 strata_vk_kernel(moe_combine SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP moe_combine.comp LAUNCHER src/pack/kernels/moe_combine_vk.cpp)
+strata_vk_kernel(rope SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP rope.comp LAUNCHER src/pack/kernels/rope_vk.cpp)
+# Phase 7.1: rope (kernels.cu:2004) — the rotary position embedding, IN PLACE.  ONE BLOCK PER
+# (token, head) row with 32 threads (a warp, one thread per frequency pair), so the grid is T*heads
+# rather than an element count.  Two sources of (cos,sin): a precomputed table when usable, else the
+# analytic path — pinned ggml arithmetic where the yarn ramp and mscale's log term apply ONLY when
+# ext_factor != 0.  CUDA branches on TAB as a template parameter; here it is a push constant.
 strata_vk_kernel(store_q8_at SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/kernels COMP store_q8_at.comp LAUNCHER src/poly/kernels/store_q8_at_vk.cpp)
 
 # Task 2.19: poly likeliest (the sampler argmax; one workgroup of 1024 like the CUDA <<<1,1024>>>).
@@ -1103,7 +1109,8 @@ set(VK_PACK_PORTED_KERNELS
   strata_vk_kernel_split_q
   strata_vk_kernel_swiglu_pair
   strata_vk_kernel_gather_rows16
-  strata_vk_kernel_moe_combine)
+  strata_vk_kernel_moe_combine
+  strata_vk_kernel_rope)
 target_link_libraries(anystrata-pack-vk PRIVATE
   ${VK_PACK_PORTED_KERNELS}
   strata_vk_pack_gemm
@@ -1335,6 +1342,18 @@ add_executable(pack_moe_combine_vk_parity src/tests/pack_moe_combine_vk_parity.c
 target_include_directories(pack_moe_combine_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(pack_moe_combine_vk_parity PRIVATE strata_vk_kernel_moe_combine strata_vk_runtime strata_vk_compat)
 add_test(NAME pack_moe_combine_vk_parity COMMAND pack_moe_combine_vk_parity)
+
+# Phase 7.1: rope — the grid is T*heads (one warp per row), NOT an element count, and the rotation is
+# IN PLACE.  Both scaling branches are covered: `none`/linear leave ext_factor at 0, yarn turns on the
+# ramp and mscale's log term, which must not apply otherwise.
+add_executable(pack_rope_vk_parity src/tests/pack_rope_vk_parity.cpp)
+target_include_directories(pack_rope_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# rope's launcher CALLS rope_table_for() and mrope_table(), which live in native_rope.cu on CUDA
+# and are defined by the host-side registry in missing.cpp here.  Without strata_vk_stubs the link
+# fails with undefined references; the registry answers {} unless STRATA_ROPE_TABLE=1, matching
+# CUDA's opt-in rule, so the analytic path runs in these cases.
+target_link_libraries(pack_rope_vk_parity PRIVATE strata_vk_kernel_rope strata_vk_runtime strata_vk_compat strata_vk_stubs)
+add_test(NAME pack_rope_vk_parity COMMAND pack_rope_vk_parity)
 
 add_executable(ik2_conv4_vk_parity src/tests/ik2_conv4_vk_parity.cpp)
 target_include_directories(ik2_conv4_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
