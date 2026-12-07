@@ -12,11 +12,11 @@
 
 namespace strata::prefill {
 namespace {
-#include "gdn_gates.spv.h"
+#include "prefill_gdn_gates.spv.h"
 
 const vk::Kernel& pl_gdn_gates() {
     static const vk::Kernel k =
-        vk::kernel_load("gdn_gates", gdn_gates_spv, gdn_gates_spv_len, 5, 16, 256, false);
+        vk::kernel_load("prefill_gdn_gates", prefill_gdn_gates_spv, prefill_gdn_gates_spv_len, 5, 16, 256, false);
     return k;
 }
 }  // namespace

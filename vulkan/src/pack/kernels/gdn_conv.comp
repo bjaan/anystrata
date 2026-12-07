@@ -1,0 +1,124 @@
+// vulkan/src/pack/kernels/gdn_conv.comp — strata::prefill::gdn_conv: a 4-tap causal depthwise conv over
+// channels, followed by an RMS-style L2 norm over each q/k head.
+//
+// This is the first kernel here that COMPOSES SEVERAL CUDA kernels into one launch, and it carries
+// STATE ACROSS TOKENS, so both are worth spelling out:
+//
+//   src/prefill/kernels.cu:324 gdn_conv_kernel (the serial arm; the launcher at :2456 picks it when
+//   T <= CONV_TILE=64 or STRATA_GDN_CONV_SERIAL is set — the arm this ports):
+//
+//     const int c = blockIdx.x*blockDim.x + threadIdx.x;  if (c >= C) return;
+//         -> ONE THREAD PER CHANNEL, walking all T tokens.  C is HARDCODED as 10240 (Flash-Next's
+//            conv width); Qwen4-35B-A3B uses a different one, so this does not fit that model — recorded
+//            here rather than retuned silently.
+//     float v0 = hist[c*3], v1 = hist[c*3+1], v2 = hist[c*3+2];
+//         -> the conv's 3-tap history, carried IN from the previous call and written BACK at the end.
+//            This is the stateful part: `hist` is both input and output, so a second call continues the
+//            conv rather than restarting it.  A port that ignored the write-back would be right for one
+//            prompt and wrong for the next.
+//     s = v0*w0 + v1*w1 + v2*w2 + x*w3;   h[t*C+c] = s / (1 + __expf(-s));
+//         -> a 4-tap causal conv then SiLU.  The taps are read in order v0,v1,v2,x and accumulated as a
+//            plain sum of products — NOT an fma chain, so the fold order is part of the contract.
+//     v0 = v1; v1 = v2; v2 = x;
+//         -> the window slides; x becomes the newest tap for the next token.
+//
+//   kernels.cu:410 gdn_l2_kernel, which the launcher runs after the conv (kernels.cu:2473):
+//     block (t, head) over the 32 q/k heads, 128 threads; ss = sum of squares over the head's S=128
+//     channels; x[i] = v * rsqrtf(ss + eps).
+//         -> ONE BLOCK PER (token, head), reduced across 4 warps through shared memory.  The reduction
+//            order is warp_sum's xor tree THEN part[0]+part[1]+part[2]+part[3] — a different fold than a
+//            naive loop, and the band has to absorb it.
+//         -> Only the FIRST 2*HK = 32 blocks (the q and k heads) are normalised; the launcher's grid is
+//            dim3(2*HK, T), so the v heads are never touched.  A port that normalised every head would
+//            change the v heads' values while leaving the rest plausible.
+//
+// Two launches, not one: the conv writes `h`, then the norm reads and rescales it.  They cannot fuse
+// without a barrier across channels that belong to different blocks, so this .comp is invoked twice by
+// the launcher with different push constants (pc.mode selects the arm).
+#version 450
+
+// The warp reduction needs these; mmvq_iq2_s.comp declares the same pair (its lines 38-39).  glslc will
+// not accept subgroupShuffleXor without the shuffle extension requested explicitly.
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+layout(local_size_x = 128) in;   // the CUDA launcher's fixed block size for both arms
+
+layout(std430, binding = 0) buffer HIST { float v[]; } bh;    // [C][3] conv state: input AND output
+layout(std430, binding = 1) readonly buffer QKV { float v[]; } bq;
+layout(std430, binding = 2) readonly buffer W { float v[]; } bw;   // [C][4] conv weights
+layout(std430, binding = 3) buffer H { float v[]; } bhh;          // [T][C] conv output, then normalised
+
+// The norm arm's cross-warp reduction buffer.  Declared at FILE scope because GLSL does not allow
+// `shared` inside a nested scope (the conv/norm arms are an if/else in main).  CUDA's equivalent is
+// `__shared__ float part[4]` inside gdn_l2_kernel, which is per-BLOCK — the same meaning.
+shared float g_part[4];
+
+layout(push_constant) uniform PC {
+    uint T;      // tokens
+    uint C;      // channels (the launcher passes 10240, as CUDA's constant)
+    uint S;      // channels per head (128) — the norm's reduction width
+    uint mode;   // 0 = conv (+ write hist back), 1 = l2 norm over q/k heads
+    float eps;   // the norm's epsilon
+} pc;
+
+// warp_sum (kernels.cu:25): the xor tree 16,8,4,2,1.  The engine forces subgroup size 32, so a full
+// mask is correct here — the same assumption mmvq_iq2_s.comp makes.
+float warp_sum(float v) {
+    for (uint o = 16u; o > 0u; o >>= 1u) v += subgroupShuffleXor(v, o);
+    return v;
+}
+
+void main() {
+    // The CONV arm is one thread per CHANNEL over a grid of C/128 blocks, so the global id IS the
+    // channel.  The NORM arm's grid is 2*HK*T blocks and its index is the channel WITHIN a head
+    // (0..S-1), which is threadIdx.x — using the global id there made 22528 of 32768 threads hit the
+    // `c >= C` guard below and return, and the rest indexed channels past their head.  Measured: the
+    // norm never landed at all (head 0's RMS stayed 0.088 where a correct norm gives ~1).
+    const uint c = gl_GlobalInvocationID.x;
+
+    if (pc.mode == 0u) {
+        if (c >= pc.C) return;
+        // --- the conv arm: kernels.cu:324 ---
+        float v0 = bh.v[c * 3u + 0u], v1 = bh.v[c * 3u + 1u], v2 = bh.v[c * 3u + 2u];
+        const float w0 = bw.v[c * 4u + 0u], w1 = bw.v[c * 4u + 1u];
+        const float w2 = bw.v[c * 4u + 2u], w3 = bw.v[c * 4u + 3u];
+        for (uint t = 0u; t < pc.T; ++t) {
+            const float x = bq.v[t * pc.C + c];
+            // A plain sum of products in tap order, NOT an fma chain: the fold order is the contract.
+            const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
+            bhh.v[t * pc.C + c] = s / (1.0 + exp(-s));
+            v0 = v1; v1 = v2; v2 = x;
+        }
+        // The window slides OUT: the next call's conv continues from these three taps.
+        bh.v[c * 3u + 0u] = v0;
+        bh.v[c * 3u + 1u] = v1;
+        bh.v[c * 3u + 2u] = v2;
+    } else {
+        // --- the norm arm: kernels.cu:410, one block per (token, head) over S channels ---
+        // CUDA launches dim3(2*HK, T); vk::kernel_launch_sized_rw is 1-D only, so the grid is flattened
+        // into x and y derived by division — the same pattern attend_batch_group.comp uses for blockIdx.y.
+        const uint blk = gl_WorkGroupID.x;
+        const uint head = blk % (2u * 16u);   // 2*HK: the q and k heads only, HK=16
+        const uint t = blk / (2u * 16u);
+        // threadIdx.x is the channel WITHIN the head (0..S-1) — CUDA's `x[threadIdx.x]`.  The global id
+        // is NOT this: the flattened grid runs to 2*HK*T blocks, so gl_GlobalInvocationID.x reaches
+        // 32768 for T=8 and most threads would fail a channel bound while the rest read past their head.
+        const uint ch = gl_LocalInvocationID.x;
+        const uint base = t * pc.C + head * pc.S;
+        const float v = bhh.v[base + ch];
+
+        float sq = warp_sum(v * v);
+        // 4 warps reduce through SHARED memory, in the SAME order CUDA does: part[0]+..+part[3].
+        //
+        // This must be a `shared` block, not a local array.  A local `float part[4]` is PER-THREAD in
+        // GLSL — every thread would write its own slot and read three uninitialised ones, so the sum of
+        // squares would be garbage and the norm would scale by the wrong factor.  Measured: head 0's RMS
+        // came out 0.088 where a correct norm gives ~1.  CUDA's `__shared__ float part[4]` is per-BLOCK,
+        // which is what `shared` means here.
+        g_part[gl_LocalInvocationIndex >> 5u] = sq;
+        barrier();
+        const float ss = g_part[0] + g_part[1] + g_part[2] + g_part[3];
+        bhh.v[base + ch] = v * inversesqrt(ss + pc.eps);
+    }
+}

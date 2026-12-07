@@ -366,7 +366,15 @@ strata_vk_kernel(gather_rows16 SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kern
 # the scalar arm covers both.  N=2560 and K=10 are Flash-Next's; Qwen4 uses 2048 and 8 — ported verbatim.
 strata_vk_kernel(moe_combine SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP moe_combine.comp LAUNCHER src/pack/kernels/moe_combine_vk.cpp)
 strata_vk_kernel(rope SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP rope.comp LAUNCHER src/pack/kernels/rope_vk.cpp)
-strata_vk_kernel(gdn_gates SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gdn_gates.comp LAUNCHER src/pack/kernels/gdn_gates_vk.cpp)
+# Named prefill_gdn_gates, NOT gdn_gates: poly already compiles src/poly/kernels/gdn_gates.comp
+# (the DECODE step, from src/poly/kernels.cu:2002) and both would emit spv/gdn_gates.spv — CMake
+# rejects a second custom rule for the same output.  Different kernels, unrelated contracts.
+strata_vk_kernel(prefill_gdn_gates SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP prefill_gdn_gates.comp LAUNCHER src/pack/kernels/prefill_gdn_gates_vk.cpp)
+strata_vk_kernel(gdn_conv SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gdn_conv.comp LAUNCHER src/pack/kernels/gdn_conv_vk.cpp)
+# Phase 7.1: gdn_conv (kernels.cu:324 conv + :410 l2 norm) — TWO LAUNCHES OF ONE SHADER selected by
+# pc.mode, because the conv writes h and the norm then rescales it; they cannot fuse without a barrier
+# across channels in different blocks.  The conv is STATEFUL: hist[c*3..] is input AND output, so a
+# second call continues the conv rather than restarting it.  C=10240/S=128 are Flash-Next's constants.
 # Phase 7.1: gdn_gates (kernels.cu:313) — the gated delta net's decay gate and beta.  Softplus with the
 # LINEAR branch above 20 (dropping it would overflow, not merely lose precision); beta is a sigmoid over
 # `ab`'s SECOND half.  HV=48 is Flash-Next's value-head count hardcoded in CUDA; Qwen4 uses 32.
@@ -1115,7 +1123,8 @@ set(VK_PACK_PORTED_KERNELS
   strata_vk_kernel_gather_rows16
   strata_vk_kernel_moe_combine
   strata_vk_kernel_rope
-  strata_vk_kernel_gdn_gates)
+  strata_vk_kernel_prefill_gdn_gates
+  strata_vk_kernel_gdn_conv)
 target_link_libraries(anystrata-pack-vk PRIVATE
   ${VK_PACK_PORTED_KERNELS}
   strata_vk_pack_gemm
@@ -1365,8 +1374,16 @@ add_test(NAME pack_rope_vk_parity COMMAND pack_rope_vk_parity)
 # log(1+exp(v)) port FAILS.  Both halves of `ab` differing by a known factor catches reading one twice.
 add_executable(pack_gdn_gates_vk_parity src/tests/pack_gdn_gates_vk_parity.cpp)
 target_include_directories(pack_gdn_gates_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(pack_gdn_gates_vk_parity PRIVATE strata_vk_kernel_gdn_gates strata_vk_runtime strata_vk_compat)
+target_link_libraries(pack_gdn_gates_vk_parity PRIVATE strata_vk_kernel_prefill_gdn_gates strata_vk_runtime strata_vk_compat)
 add_test(NAME pack_gdn_gates_vk_parity COMMAND pack_gdn_gates_vk_parity)
+
+# Phase 7.1: gdn_conv — the STATE case is the point: two calls on the same history buffer, since a port
+# that ignored the write-back passes a single-call test and fails here.  Absolute bands (the conv's
+# outputs are O(1) and the norm rescales to unit RMS, so a relative band on a near-zero element dominates).
+add_executable(pack_gdn_conv_vk_parity src/tests/pack_gdn_conv_vk_parity.cpp)
+target_include_directories(pack_gdn_conv_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(pack_gdn_conv_vk_parity PRIVATE strata_vk_kernel_gdn_conv strata_vk_runtime strata_vk_compat)
+add_test(NAME pack_gdn_conv_vk_parity COMMAND pack_gdn_conv_vk_parity)
 
 add_executable(ik2_conv4_vk_parity src/tests/ik2_conv4_vk_parity.cpp)
 target_include_directories(ik2_conv4_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
