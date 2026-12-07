@@ -1,0 +1,113 @@
+// vulkan/src/pack/kernels/gr_mix.comp — strata::prefill::gr_mix: combine the hyper-connection's HC gated
+// streams into one mixed row, with up to three optional 16-bit outputs.
+//
+// Line-by-line translation of src/prefill/kernels.cu:277 gr_mix_kernel with its launcher at :2439:
+//
+//   const int64_t i = blockIdx.x*blockDim.x + threadIdx.x;  if (i >= T*N) return;
+//       -> one index per thread over T*N, exact grid (blocks_for(T*N)), no cap, no stride loop.
+//   t = i/N, d = i%N
+//       -> (token, column).  N is HARDCODED as 2560 and HC as 4 (kernels.cu:22); D = N*HC = 10240.
+//          Qwen4-35B-A3B uses different ones, so this does not fit that model — recorded rather than
+//          retuned silently.
+//   for (c = 0; c < HC; ++c) { j = t*D + c*N + d; s = fmaf(xn[j], sigm(g[j]), s); }
+//       -> the gated sum over the HC streams.  TWO things here are part of the contract:
+//          * the accumulation is an FMA CHAIN in stream order — fmaf(xn, sigm(g), s), not xn*sigm + s.
+//            A different fold changes the last bits, so the band absorbs it rather than demanding exactness.
+//          * `g` (the launcher's parameter name is `gated`) is indexed by the SAME j as `xn`, i.e. it is
+//            [T][D] laid out stream-major, NOT a per-token scalar.  A port that read g[t*N+d] would gate
+//            every stream identically and still produce plausible numbers.
+//   s /= (float) HC;
+//       -> the mean over streams.  Dividing AFTER the sum, not scaling each term: with an FMA chain the
+//          two are not bit-identical.
+//   mixed16[i] = act16(s);  mixed16_lo[i] = bf_lo(s, h);  mixed_h[i] = hf(s);
+//       -> THREE optional outputs, each independently null in CUDA:
+//          * mixed16 is the BF16 image (act16 == bf on the CUDA path; the saturating arm is HIP-only);
+//          * mixed16_lo is its residual, computed from h — the same image, not a converted one;
+//          * mixed_h is an FP16 image via hf() (:44), a DIFFERENT encoder from act16 and NOT saturating.
+//          A port that conflated mixed16 and mixed_h would store BF16 bits where FP16 was expected.
+#version 450
+
+layout(local_size_x = 256) in;   // the CUDA launcher's fixed block size (blocks_for default t=256)
+
+layout(std430, binding = 0) readonly buffer XN { float v[]; } bx;    // [T][D] gated streams
+layout(std430, binding = 1) readonly buffer G { float v[]; } bg;     // [T][D] the gates, same layout
+layout(std430, binding = 2) buffer MIXED { float v[]; } bm;          // [T][N]
+layout(std430, binding = 3) buffer MIX16 { uint v[]; } bh;           // BF16 image (X when unused)
+layout(std430, binding = 4) buffer MIXH { uint v[]; } bhh;           // FP16 image (X when unused)
+layout(std430, binding = 5) buffer MIX16LO { uint v[]; } blo;        // residual (X when unused)
+
+layout(push_constant) uniform PC {
+    uint T;         // tokens
+    uint N;         // columns per token (the launcher passes 2560, as CUDA's constant)
+    uint HC;        // hyper-connection streams (4)
+    uint has_16;    // whether binding 3 holds real output
+    uint has_h;     // whether binding 4 holds real output
+    uint has_lo;    // whether binding 5 holds real output
+} pc;
+
+// sigm (:43): CUDA's FAST intrinsic __expf.  GLSL has no fast-exp and exp() is accurate, so the band
+// absorbs that last-bit difference rather than demanding exactness.
+float sigm(float x) { return 1.0 / (1.0 + exp(-x)); }
+
+// bf() (:35): round-to-nearest-even on the truncated high half.  Can carry into the exponent.
+uint bf_bits(float f) {
+    uint u = floatBitsToUint(f);
+    u += 0x7FFFu + ((u >> 16u) & 1u);
+    return (u >> 16u) & 0xFFFFu;
+}
+
+float bf_to_f32(uint h) { return uintBitsToFloat(h << 16u); }
+
+// f32 -> f16 bits, RNE (:44 hf()).  A NaN is exponent-field 0xFF with a nonzero mantissa (0x7E00);
+// anything past the range overflows to infinity (0x7C00).  Testing "man != 0" alone would misread an
+// overflowing finite value as a NaN — measured against __float2half_rn.
+uint f16_bits(float f) {
+    const uint b = floatBitsToUint(f);
+    const uint sign = (b >> 16u) & 0x8000u;
+    int exp = int((b >> 23u) & 0xFFu) - 127 + 15;
+    uint man = b & 0x7FFFFFu;
+    if (((b >> 23u) & 0xFFu) == 0xFFu && man != 0u) return sign | 0x7E00u;
+    if (exp >= 31) return sign | 0x7C00u;
+    if (exp <= 0) {
+        man |= 0x800000u;
+        const uint sh = uint(1 - exp) + 13u;
+        uint h = (sh >= 32u) ? 0u : (man >> sh);
+        const uint rem = (sh >= 32u) ? 0u : (man & ((1u << sh) - 1u));
+        if (sh < 32u && (rem > (1u << (sh - 1u)) || (rem == (1u << (sh - 1u)) && (h & 1u) != 0u))) h++;
+        return sign | h;
+    }
+    uint hman = man >> 13u;
+    const uint rem = man & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hman & 1u) != 0u)) {
+        hman++;
+        if (hman == 0x400u) { hman = 0u; exp++; if (exp >= 31) return sign | 0x7C00u; }
+    }
+    return sign | (uint(exp) << 10u) | hman;
+}
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.T * pc.N) return;
+    const uint t = i / pc.N;
+    const uint d = i % pc.N;
+
+    // The gated sum over the HC streams: an FMA CHAIN in stream order, and `g` shares xn's layout.
+    float s = 0.0;
+    for (uint c = 0u; c < pc.HC; ++c) {
+        const uint j = t * (pc.N * pc.HC) + c * pc.N + d;
+        s = fma(bx.v[j], sigm(bg.v[j]), s);
+    }
+    // The mean AFTER the sum, not a per-term scale: with an FMA chain the two are not bit-identical.
+    s /= float(pc.HC);
+
+    bm.v[i] = s;
+
+    if (pc.has_16 != 0u) {
+        const uint h = bf_bits(s);
+        bh.v[i] = h;
+        // The residual is computed from h — this same BF16 image, not a converted one.
+        if (pc.has_lo != 0u) blo.v[i] = bf_bits(s - bf_to_f32(h));
+    }
+    // mixed_h is a DIFFERENT encoder (hf(), :44) from act16 — FP16, not BF16.
+    if (pc.has_h != 0u) bhh.v[i] = f16_bits(s);
+}
