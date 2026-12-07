@@ -1,0 +1,150 @@
+// vulkan/src/pack/kernels/gr_norm.comp — strata::prefill::gr_norm: RMS-normalise the hyper-connection's
+// residual rows, then write them as a 16-bit activation image plus an optional BF16 residual.
+//
+// Line-by-line translation of src/prefill/kernels.cu:107 gr_norm_kernel with its launcher at :2373:
+//
+//   const int64_t row = blockIdx.x;      // t * HC + c
+//   const int c = row % HC;              // HC = 4 (kernels.cu:22)
+//   const float* r = R + row * N;        // N = 2560, also hardcoded
+//       -> ONE BLOCK PER ROW (t*HC+c), 256 threads striding over N columns.  The grid is T*HC, not an
+//          element count.  Both N and HC are Flash-Next's constants; Qwen4-35B-A3B differs, so this does
+//          not fit that model — recorded here rather than retuned silently.
+//   for (d = threadIdx.x; d < N; d += blockDim.x) ss += r[d]*r[d];
+//       -> the sum of squares, strided.  The FOLD ORDER is part of the contract: a grid-stride walk over
+//          256 threads accumulates in a different order than one thread walking all N, and the band has
+//          to absorb that rather than demanding exactness.
+//   rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
+//       -> block_sum (:87) is warp_sum's xor tree, then the per-warp partials walked in ORDER by warp 0
+//          and reduced again.  gdn_norm.comp uses the same shape (shared float part[] + barrier), which
+//          is the precedent followed here.
+//   v = r[d] * rs * w[c*N + d];
+//       -> the per-stream weight w is indexed by c*N, so each of the HC streams has its OWN row of weights.
+//          A port that used one shared row would normalise every stream identically and look plausible.
+//   xn16[..] = f16img ? bf_to_hf_conv(h) : h;
+//       -> TWO image formats.  With f16img the BF16 image is converted to FP16 first (:72), clamping to
+//          +-65504 but NOT touching infinities — `!isinf(f)` is explicit, so an infinity stays one.  The
+//          default path stores h (BF16) directly.  Both are tested; a port that always converted would be
+//          wrong on the default path.
+//   if (xn16_lo) xn16_lo[..] = bf_lo(v, h);
+//       -> the residual: what the BF16 image left out of v, itself in BF16 (:42).  Note it is computed
+//          from h — the UNCONVERTED image — even when f16img stored a converted one.  That asymmetry is
+//          CUDA's and is reproduced rather than "corrected".
+#version 450
+
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+layout(local_size_x = 256) in;   // the CUDA launcher's fixed block size (kernels.cu:2375)
+
+layout(std430, binding = 0) readonly buffer R { float v[]; } br;     // [T*HC][N] residual rows
+layout(std430, binding = 1) readonly buffer W { float v[]; } bw;     // [HC][N] per-stream weights
+layout(std430, binding = 2) buffer XN { float v[]; } bx;             // [T*HC][N] normalised
+layout(std430, binding = 3) buffer XN16 { uint v[]; } bh;            // images, low 16 bits
+layout(std430, binding = 4) buffer XN16LO { uint v[]; } blo;         // residual (X when unused)
+
+// block_sum's per-warp partials.  File scope: GLSL forbids `shared` in a nested scope, and gdn_norm.comp
+// declares its equivalent the same way.
+shared float part[8];   // 256 threads / 32 = 8 warps
+
+layout(push_constant) uniform PC {
+    uint N;         // columns per row (the launcher passes 2560, as CUDA's constant)
+    uint HC;        // hyper-connection streams (4)
+    uint eps_bits;  // eps, passed as bits so the shader sees exactly what CUDA does
+    uint f16img;    // store an FP16 image (converted) rather than BF16
+    uint has_lo;    // whether binding 4 holds real output
+} pc;
+
+// warp_sum (kernels.cu:25): the xor tree 16,8,4,2,1.  The engine forces subgroup size 32.
+float warp_sum(float v) {
+    for (uint o = 16u; o > 0u; o >>= 1u) v += subgroupShuffleXor(v, o);
+    return v;
+}
+
+// block_sum (kernels.cu:87): warp_sum, then the per-warp partials walked IN ORDER by warp 0 and reduced
+// again.  The order matters — a different fold changes the last bits.
+float block_sum(float v) {
+    const uint lane = gl_LocalInvocationID.x & 31u;
+    const uint w = gl_LocalInvocationID.x >> 5u;
+    v = warp_sum(v);
+    barrier();
+    if (lane == 0u) part[w] = v;
+    barrier();
+    const uint nw = (256u + 31u) >> 5u;   // blockDim.x rounded up to warps = 8
+    float t = (gl_LocalInvocationID.x < nw) ? part[gl_LocalInvocationID.x] : 0.0f;
+    if (w == 0u) t = warp_sum(t);
+    if (gl_LocalInvocationID.x == 0u) part[0] = t;
+    barrier();
+    return part[0];
+}
+
+// bf() (kernels.cu:35): round-to-nearest-even on the truncated high half.
+uint bf_bits(float f) {
+    uint u = floatBitsToUint(f);
+    u += 0x7FFFu + ((u >> 16u) & 1u);
+    return (u >> 16u) & 0xFFFFu;
+}
+
+float bf_to_f32(uint h) { return uintBitsToFloat(h << 16u); }
+
+// f32 -> f16 bits, RNE.  A NaN is exponent-field 0xFF with a nonzero mantissa (0x7E00); anything past the
+// range overflows to infinity (0x7C00).  Testing "man != 0" alone would misread an overflowing finite
+// value as a NaN — measured against __float2half_rn.
+uint f16_f32_bits(float f) {
+    const uint b = floatBitsToUint(f);
+    const uint sign = (b >> 16u) & 0x8000u;
+    int exp = int((b >> 23u) & 0xFFu) - 127 + 15;
+    uint man = b & 0x7FFFFFu;
+    if (((b >> 23u) & 0xFFu) == 0xFFu && man != 0u) return sign | 0x7E00u;
+    if (exp >= 31) return sign | 0x7C00u;
+    if (exp <= 0) {
+        man |= 0x800000u;
+        const uint sh = uint(1 - exp) + 13u;
+        uint h = (sh >= 32u) ? 0u : (man >> sh);
+        const uint rem = (sh >= 32u) ? 0u : (man & ((1u << sh) - 1u));
+        if (sh < 32u && (rem > (1u << (sh - 1u)) || (rem == (1u << (sh - 1u)) && (h & 1u) != 0u))) h++;
+        return sign | h;
+    }
+    uint hman = man >> 13u;
+    const uint rem = man & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hman & 1u) != 0u)) {
+        hman++;
+        if (hman == 0x400u) { hman = 0u; exp++; if (exp >= 31) return sign | 0x7C00u; }
+    }
+    return sign | (uint(exp) << 10u) | hman;
+}
+
+// bf_to_hf_conv (:72): the BF16 image as an FP16 one, clamping to +-65504 but leaving infinities alone —
+// `!isinf(f)` is explicit in CUDA, so an infinity stays an infinity rather than becoming 65504.
+uint bf_to_hf_conv(uint b) {
+    float f = bf_to_f32(b);
+    if (f > 65504.0 && !isinf(f)) f = 65504.0;
+    else if (f < -65504.0 && !isinf(f)) f = -65504.0;
+    return f16_f32_bits(f);
+}
+
+void main() {
+    const uint row = gl_WorkGroupID.x;              // t * HC + c
+    const uint c = row % pc.HC;
+    const uint base = row * pc.N;
+    const float eps = uintBitsToFloat(pc.eps_bits);
+
+    // The sum of squares, strided over 256 threads.  The fold order is part of the contract.
+    float ss = 0.0;
+    for (uint d = gl_LocalInvocationID.x; d < pc.N; d += 256u) {
+        const float v = br.v[base + d];
+        ss += v * v;
+    }
+    const float rs = inversesqrt(block_sum(ss) / float(pc.N) + eps);
+
+    for (uint d = gl_LocalInvocationID.x; d < pc.N; d += 256u) {
+        // The per-stream weight: w[c*N + d], so each of the HC streams has its OWN row.
+        const float v = br.v[base + d] * rs * bw.v[c * pc.N + d];
+        bx.v[base + d] = v;
+
+        const uint h = bf_bits(v);
+        bh.v[base + d] = (pc.f16img != 0u) ? bf_to_hf_conv(h) : h;
+        // The residual is computed from h — the UNCONVERTED image — even when f16img stored a converted
+        // one.  That asymmetry is CUDA's (:122) and is reproduced rather than corrected.
+        if (pc.has_lo != 0u) blo.v[base + d] = bf_bits(v - bf_to_f32(h));
+    }
+}

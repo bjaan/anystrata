@@ -372,6 +372,11 @@ strata_vk_kernel(rope SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP 
 strata_vk_kernel(prefill_gdn_gates SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP prefill_gdn_gates.comp LAUNCHER src/pack/kernels/prefill_gdn_gates_vk.cpp)
 strata_vk_kernel(gdn_conv SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gdn_conv.comp LAUNCHER src/pack/kernels/gdn_conv_vk.cpp)
 strata_vk_kernel(gr_silu SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_silu.comp LAUNCHER src/pack/kernels/gr_silu_vk.cpp)
+strata_vk_kernel(gr_norm SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_norm.comp LAUNCHER src/pack/kernels/gr_norm_vk.cpp)
+# Phase 7.1: gr_norm (kernels.cu:107) — RMS-normalise the hyper-connection's residual rows, then write a
+# 16-bit image plus an optional BF16 residual.  ONE BLOCK PER ROW (t*HC+c), grid T*HC not an element count.
+# TWO image formats: f16img converts the BF16 image to FP16 (clamping +-65504 but leaving infinities alone);
+# the residual is computed from the UNCONVERTED image either way, which is CUDA's asymmetry at :122.
 # Phase 7.1: gr_silu (kernels.cu:267) — the hyper-connection's low-rank stream through SiLU, as a BF16
 # activation image plus its optional residual.  act16 is bf() on the CUDA path (the hf_sat() arm is HIP-only).
 # HC=4 and LR=320 are Flash-Next's constants; Qwen4 differs.  The /HC division is part of the contract.
@@ -1129,7 +1134,8 @@ set(VK_PACK_PORTED_KERNELS
   strata_vk_kernel_rope
   strata_vk_kernel_prefill_gdn_gates
   strata_vk_kernel_gdn_conv
-  strata_vk_kernel_gr_silu)
+  strata_vk_kernel_gr_silu
+  strata_vk_kernel_gr_norm)
 target_link_libraries(anystrata-pack-vk PRIVATE
   ${VK_PACK_PORTED_KERNELS}
   strata_vk_pack_gemm
@@ -1397,6 +1403,14 @@ add_executable(pack_gr_silu_vk_parity src/tests/pack_gr_silu_vk_parity.cpp)
 target_include_directories(pack_gr_silu_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(pack_gr_silu_vk_parity PRIVATE strata_vk_kernel_gr_silu strata_vk_runtime strata_vk_compat)
 add_test(NAME pack_gr_silu_vk_parity COMMAND pack_gr_silu_vk_parity)
+
+# Phase 7.1: gr_norm — the per-stream weights (w[c*N+d]) differ by a KNOWN factor so a shared-row port
+# fails loudly; both image formats are covered, and the residual is checked against the UNCONVERTED image
+# in both modes (CUDA's asymmetry at :122).  Errors scale by each ROW's magnitude, not a fixed floor.
+add_executable(pack_gr_norm_vk_parity src/tests/pack_gr_norm_vk_parity.cpp)
+target_include_directories(pack_gr_norm_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(pack_gr_norm_vk_parity PRIVATE strata_vk_kernel_gr_norm strata_vk_runtime strata_vk_compat)
+add_test(NAME pack_gr_norm_vk_parity COMMAND pack_gr_norm_vk_parity)
 
 add_executable(ik2_conv4_vk_parity src/tests/ik2_conv4_vk_parity.cpp)
 target_include_directories(ik2_conv4_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
