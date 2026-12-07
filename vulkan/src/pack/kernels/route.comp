@@ -1,0 +1,126 @@
+// vulkan/src/pack/kernels/route.comp — strata::prefill::route: the MoE router's top-k selection.
+// One WARP per token; each lane holds REG experts strided by 32, so a warp covers REG*32 of them.
+//
+// Line-by-line translation of src/prefill/kernels.cu:1855 route_kernel<REG> with its launcher at :2563.
+// The launcher picks REG from n_expert (512 -> 16, 256 -> 8); Qwen4-35B-A3B has 256 experts, so REG = 8.
+// This .comp takes REG as a compile-time constant through -DROUTE_REG so one source serves both.
+//
+//   const int64_t t = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);  if (t >= T) return;
+//       -> ONE WARP PER TOKEN: 256 threads are 8 warps, so a block handles 8 tokens and the grid is
+//          (T+7)/8.  t comes from the warp index, not the thread index.
+//   const int lane = threadIdx.x & 31;
+//   v[i] = lg[lane + i*32]                       // each lane strides by 32 across the experts
+//   mx = warp_max(max over i of v[i])            // the softmax's max, for stability
+//   v[i] = expf(v[i] - mx); sum += v[i]
+//   rcp = 1 / warp_sum(sum)                      // the softmax denominator, reduced across the warp
+//   v[i] *= rcp; if (isnan(v[i])) v[i] = -FLT_MAX;
+//       -> THE NaN GUARD IS PART OF THE CONTRACT.  A lane whose whole row was -inf produces 0/0; CUDA
+//          replaces it with -FLT_MAX so it can never win a comparison and be selected as an expert.
+//          Dropping the guard would let a NaN propagate into `best` and corrupt the ranking.
+//
+//   for (rank = 0..9) {                          // K = 10 experts per token, hardcoded
+//       best/ex: this lane's maximum, with its EXPERT INDEX (lane + i*32)
+//       for m in 16,8,4,2,1: shuffle-xor both best and ex together; take the other side when it is
+//           strictly greater, OR equal with a SMALLER index
+//           -> THE TIE-BREAK IS BY EXPERT INDEX, and it must compare BOTH values.  A port that broke
+//              ties arbitrarily would select different experts on equal logits — plausible ids, wrong
+//              routing.  `ob == best && oi < ex` is what makes the selection deterministic.
+//       if ((ex & 31) == lane) { v[ex/32] = -inf; selected_sum += best; }
+//           -> the winning lane removes its own pick so the next rank finds the following best.
+//       if (lane == 0) ids[t*10 + rank] = ex;    // only lane 0 records the id
+//       if (rank == lane) selected = best;       // each of the first 10 lanes keeps one rank's value
+//   }
+//   selected_sum = fmaxf(warp_sum(selected_sum), 6.103515625e-5f);
+//       -> THE FLOOR ON THE DENOMINATOR.  6.103515625e-5 is 2^-14, the smallest normal f16 — so a token
+//          whose selected weights sum to nothing still divides cleanly instead of producing inf or NaN.
+//   if (lane < 10) wout[t*10 + lane] = selected / selected_sum;
+//       -> the first 10 lanes each write one normalised weight.
+//
+// K = 10 is Flash-Next's expert_used_count; Qwen4-35B-A3B uses 8.  Ported verbatim rather than retuned —
+// recorded here so the mismatch is visible rather than discovered later.
+#version 450
+
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+#ifndef ROUTE_REG
+#define ROUTE_REG 8   // experts per lane; REG*32 must cover n_expert (the launcher's choice)
+#endif
+
+layout(local_size_x = 256) in;   // 8 warps: the CUDA launcher's block size (kernels.cu:2565)
+
+layout(std430, binding = 0) readonly buffer LOGITS { float v[]; } bl;   // [T][ROUTE_REG*32]
+layout(std430, binding = 1) buffer IDS { int v[]; } bid;                // [T][10]
+layout(std430, binding = 2) buffer WOUT { float v[]; } bw;              // [T][10]
+
+layout(push_constant) uniform PC { uint T; } pc;
+
+// GLSL has no INFINITY macro, so the f32 positive-infinity bit pattern is spelled out.  CUDA's -INFINITY
+// and FLT_MAX appear in this kernel for the same reason: they are values, not macros here.
+const float F_POS_INF = uintBitsToFloat(0x7F800000u);
+const float F_NEG_INF = uintBitsToFloat(0xFF800000u);
+const float F_MIN_NORM = -3.4028234663852886e+38;   // -FLT_MAX, the NaN guard's replacement
+
+// warp_max (:30): the xor tree with fmaxf.
+float warp_max(float v) {
+    for (int o = 16; o > 0; o >>= 1) v = max(v, subgroupShuffleXor(v, o));
+    return v;
+}
+
+// warp_sum (:25): the xor tree with addition.
+float warp_sum(float v) {
+    for (int o = 16; o > 0; o >>= 1) v += subgroupShuffleXor(v, o);
+    return v;
+}
+
+void main() {
+    // ONE WARP PER TOKEN: t is the warp index within the whole grid.
+    const uint t = gl_WorkGroupID.x * (256u >> 5u) + (gl_LocalInvocationID.x >> 5u);
+    if (t >= pc.T) return;
+    const uint lane = gl_LocalInvocationID.x & 31u;
+
+    const uint base = t * (ROUTE_REG * 32u);
+    float v[ROUTE_REG];
+    for (int i = 0; i < ROUTE_REG; ++i) v[i] = bl.v[base + lane + uint(i) * 32u];
+
+    // The softmax's max, for stability.
+    float mx = F_NEG_INF;
+    for (int i = 0; i < ROUTE_REG; ++i) mx = max(mx, v[i]);
+    mx = warp_max(mx);
+
+    float sum = 0.0;
+    for (int i = 0; i < ROUTE_REG; ++i) { v[i] = exp(v[i] - mx); sum += v[i]; }
+    const float rcp = 1.0 / warp_sum(sum);
+    for (int i = 0; i < ROUTE_REG; ++i) {
+        v[i] *= rcp;
+        // THE NaN GUARD: a lane whose whole row was -inf gives 0/0, and -FLT_MAX can never win a
+        // comparison — so it is never selected.  Without this a NaN would corrupt the ranking.
+        if (isnan(v[i])) v[i] = F_MIN_NORM;
+    }
+
+    float selected = 0.0, selected_sum = 0.0;
+    for (int rank = 0; rank < 10; ++rank) {
+        float best = v[0];
+        int ex = int(lane);
+        for (int i = 1; i < ROUTE_REG; ++i)
+            if (v[i] > best) { best = v[i]; ex = int(lane) + i * 32; }
+
+        // The tie-break compares BOTH the value and the index: equal values resolve to the SMALLER index,
+        // which is what makes the selection deterministic.
+        for (int m = 16; m > 0; m >>= 1) {
+            const float ob = subgroupShuffleXor(best, m);
+            const int oi = subgroupShuffleXor(ex, m);
+            if (ob > best || (ob == best && oi < ex)) { best = ob; ex = oi; }
+        }
+
+        // The winning lane removes its own pick so the next rank finds the following best.
+        if ((ex & 31) == int(lane)) { v[ex / 32] = F_NEG_INF; selected_sum += best; }
+        if (lane == 0u) bid.v[t * 10u + uint(rank)] = ex;
+        if (rank == int(lane)) selected = best;
+    }
+
+    // THE FLOOR ON THE DENOMINATOR: 2^-14, the smallest normal f16, so a token whose selected weights sum
+    // to nothing still divides cleanly instead of producing inf or NaN.
+    selected_sum = max(warp_sum(selected_sum), 6.103515625e-5);
+    if (lane < 10u) bw.v[t * 10u + lane] = selected / selected_sum;
+}

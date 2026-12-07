@@ -377,6 +377,28 @@ strata_vk_kernel(gr_mix SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COM
 strata_vk_kernel(gr_broadcast SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_broadcast.comp LAUNCHER src/pack/kernels/gr_broadcast_vk.cpp)
 strata_vk_kernel(gr_write SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_write.comp LAUNCHER src/pack/kernels/gr_write_vk.cpp)
 strata_vk_kernel(gr_norm_rs SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_norm_rs.comp LAUNCHER src/pack/kernels/gr_norm_rs_vk.cpp)
+
+# Phase 7.1: route (kernels.cu:1855) — the MoE router's top-k selection, ONE WARP PER TOKEN.  TWO template
+# arms as CUDA has them: REG=16 for 512 experts, REG=8 for 256 (Qwen4's count).  Built the rms_norm way —
+# one library, two -DROUTE_REG variants — since strata_vk_kernel takes a single COMP.
+set(_route_spvs "")
+foreach(_reg 8 16)
+  set(_spv ${CMAKE_CURRENT_BINARY_DIR}/spv/route${_reg}.spv)
+  add_custom_command(OUTPUT ${_spv}
+    COMMAND ${CMAKE_COMMAND} -E env VK_GLSLC_MODE=${GLSLC_MODE} VK_GLSLC_TOOL=${GLSLC_TOOL}
+            ${VK_GLSLC} --target-env=vulkan1.3 -O -DROUTE_REG=${_reg}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels/route.comp -o ${_spv}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels/route.comp ${VK_GLSLC}
+    COMMENT "vk-glslc route.comp ROUTE_REG=${_reg}")
+  set(_inc ${CMAKE_CURRENT_BINARY_DIR}/spv/route${_reg}.spv.h)
+  add_custom_command(OUTPUT ${_inc}
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spv.py ${_spv} ${_inc} route${_reg}
+    DEPENDS ${_spv})
+  list(APPEND _route_spvs ${_inc})
+endforeach()
+add_library(strata_vk_kernel_route STATIC src/pack/kernels/route_vk.cpp ${_route_spvs})
+target_include_directories(strata_vk_kernel_route PUBLIC ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_BINARY_DIR}/spv)
+target_link_libraries(strata_vk_kernel_route PUBLIC strata_vk_runtime strata_vk_compat)
 # Phase 7.1: gr_norm_rs (kernels.cu:127) — gr_norm's sibling: the ROW SCALE only plus the 16-bit image, with
 # NO FP32 normalised copy (gr_mix_r recomputes r*rs*w itself, so T*10240 floats of traffic are saved).  The
 # image's row uses a DIFFERENT stride than R's: token (row/HC) at runtime `ldx`, not N.
@@ -1155,7 +1177,8 @@ set(VK_PACK_PORTED_KERNELS
   strata_vk_kernel_gr_mix
   strata_vk_kernel_gr_broadcast
   strata_vk_kernel_gr_write
-  strata_vk_kernel_gr_norm_rs)
+  strata_vk_kernel_gr_norm_rs
+  strata_vk_kernel_route)
 target_link_libraries(anystrata-pack-vk PRIVATE
   ${VK_PACK_PORTED_KERNELS}
   strata_vk_pack_gemm
@@ -1464,6 +1487,18 @@ add_executable(pack_gr_norm_rs_vk_parity src/tests/pack_gr_norm_rs_vk_parity.cpp
 target_include_directories(pack_gr_norm_rs_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(pack_gr_norm_rs_vk_parity PRIVATE strata_vk_kernel_gr_norm_rs strata_vk_runtime strata_vk_compat)
 add_test(NAME pack_gr_norm_rs_vk_parity COMMAND pack_gr_norm_rs_vk_parity)
+
+# Phase 7.1: route — a SELECTION kernel, so ids must match EXACTLY (a different expert is wrong, there is
+# no "close") and weights get the band.  The tie case has many exactly-equal logits, which is where an
+# arbitrary tie-break shows up; the all--inf row exercises the NaN guard, whose failure would be silent
+# because NaN comparisons are false.
+add_executable(pack_route_vk_parity src/tests/pack_route_vk_parity.cpp)
+target_include_directories(pack_route_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# route's launcher CALLS vk_engine::missing() for an n_expert it cannot serve, which lives in
+# missing.cpp here (native_rope.cu on CUDA) — without strata_vk_stubs the link fails with an
+# undefined reference.  Same class as rope needing it for rope_table_for().
+target_link_libraries(pack_route_vk_parity PRIVATE strata_vk_kernel_route strata_vk_runtime strata_vk_compat strata_vk_stubs)
+add_test(NAME pack_route_vk_parity COMMAND pack_route_vk_parity)
 
 add_executable(ik2_conv4_vk_parity src/tests/ik2_conv4_vk_parity.cpp)
 target_include_directories(ik2_conv4_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
