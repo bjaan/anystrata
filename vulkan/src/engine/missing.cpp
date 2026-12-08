@@ -16,6 +16,23 @@
 
 namespace strata::vk_engine {
 
+// A kernel the CALLER has a fallback for: log once and return, so the caller's own path runs instead of the
+// process dying.  This is not a workaround — CUDA does exactly this for gfx906 (qsa_prompt_attn.cu:2263 returns
+// false with "the tensor-core and WMMA kernels are not for it; the FP32 kernel runs"), and prefill.cpp:3265 is
+// written `if (old || !qsa_prompt_attn_batch(...)) qsa_decode_attn_batch(...)`, i.e. the fallback is the
+// DESIGNED path for a device without tensor cores.  gfx1013 has none.
+//
+// The distinction from missing() matters: that one HALTS because continuing would answer with outputs nobody
+// wrote.  Here the caller writes them, through a kernel that IS ported.  The name is still logged, so an
+// unported path stays observable rather than silently succeeding.
+void missing_with_fallback(const char* name) {
+    static std::mutex mu;
+    static std::set<std::string> seen;
+    std::lock_guard<std::mutex> lk(mu);
+    if (seen.insert(name).second)
+        std::fprintf(stderr, "strata-vk: %s has no Vulkan implementation; the caller's fallback runs\n", name);
+}
+
 void missing(const char* name) {
     static const bool log_only = [] {
         const char* v = std::getenv("STRATA_VK_STUBS");

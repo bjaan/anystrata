@@ -793,7 +793,12 @@ target_link_libraries(strata_vk_kernel_gdn PUBLIC strata_vk_runtime strata_vk_co
 # any link line — the stubs exist only so the link COMPLETES and the run names what is missing; a symbol
 # defined in a kernel lib resolves from that lib, never from the trap. (Static libs: first definition
 # wins; strata_vk_stubs is the tail.)
-add_library(strata_vk_stubs STATIC src/engine/missing.cpp src/engine/stubs_gen.cpp)
+# Phase 7.1: qsa_prompt_attn_fallback.cpp defines qsa_prompt_attn_batch to LOG and return false, so
+# prefill.cpp:3265's fallback (qsa_decode_attn_batch) runs instead of the process halting.  It sits BEFORE
+# stubs_gen.cpp on the archive so its definition wins — and gen_stubs.py lists it HOST_DEFINED so no trap
+# is generated for it.
+add_library(strata_vk_stubs STATIC src/engine/missing.cpp src/pack/qsa_prompt_attn_fallback.cpp
+          src/engine/stubs_gen.cpp)
 target_include_directories(strata_vk_stubs PUBLIC
   ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/vulkan_compat
   ${STRATA_VK_GGML_DIR}/src)   # missing.cpp's byte tables include ggml-common.h (block_* structs)
