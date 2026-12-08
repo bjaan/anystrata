@@ -93,6 +93,7 @@ float f16_to_f32(uint16_t h) {
 
 constexpr int64_t Q5_BLOCK_BYTES = 176;   // dm@0(4) + scales@4(12) + qh@16(32) + qs@48(128)
 constexpr int64_t IQ4XS_BLOCK_BYTES = 136; // d@0(2) + scales_h@2(2) + scales_l@4(4) + qs@8(128)
+constexpr int64_t Q6K_BLOCK_BYTES = 210;   // ql@0(128) + qh@128(64) + scales@192(16) + d@208(2)
 
 // kvalues_iq4nl (ggml-common.h:1120).
 static const int kIQ4NL[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
@@ -100,7 +101,8 @@ static const int kIQ4NL[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 
 int run_case(const char* name, int64_t n_blocks, uint32_t seed, int type = 12) {
     const int64_t n = n_blocks * QK_K;
     const int64_t bbytes = type == 13 ? Q5_BLOCK_BYTES
-                         : type == 23 ? IQ4XS_BLOCK_BYTES : BLOCK_BYTES;
+                         : type == 23 ? IQ4XS_BLOCK_BYTES
+                         : type == 14 ? Q6K_BLOCK_BYTES : BLOCK_BYTES;
     std::mt19937 rng(seed);
     std::uniform_int_distribution<int> byte_d(0, 255);
 
@@ -129,6 +131,13 @@ int run_case(const char* name, int64_t n_blocks, uint32_t seed, int type = 12) {
             b[2] = uint8_t(sh & 0xFF); b[3] = uint8_t(sh >> 8);
             for (int i = 0; i < 4; ++i) b[4 + i] = uint8_t(byte_d(rng));      // scales_l
             for (int i = 0; i < 128; ++i) b[8 + i] = uint8_t(byte_d(rng));    // qs
+        } else if (type == 14) {
+            // ql@0(128), qh@128(64), scales@192(16, int8), d@208(2).
+            for (int i = 0; i < 128; ++i) b[0 + i] = uint8_t(byte_d(rng));    // ql
+            for (int i = 0; i < 64; ++i) b[128 + i] = uint8_t(byte_d(rng));   // qh
+            for (int i = 0; i < 16; ++i) b[192 + i] = uint8_t(byte_d(rng));   // scales (int8)
+            const uint16_t hd = ref_f16(0.05f + 0.01f * float(ib % 4));
+            b[208] = uint8_t(hd & 0xFF); b[209] = uint8_t(hd >> 8);           // d
         } else {
             for (int i = 0; i < 128; ++i) b[16 + i] = uint8_t(byte_d(rng));   // qs
         }
@@ -158,6 +167,37 @@ int run_case(const char* name, int64_t n_blocks, uint32_t seed, int type = 12) {
         const uint8_t* b = blob.data() + (size_t) ib * (size_t) bbytes;
         const float dall = f16_to_f32(uint16_t(b[0] | (b[1] << 8)));
         const float dmin = f16_to_f32(uint16_t(b[2] | (b[3] << 8)));
+        if (type == 14) {
+            // Q6_K: ql@0, qh@128, scales@192 (int8), d@208.  Each of the 64 thread roles runs at tid and
+            // tid+32; is = 8*ip + il/16 selects the scale and the six-bit code is biased by -32.
+            auto sb = [&](uint B) -> int { const uint v = b[B]; return v >= 128u ? int(v) - 256 : int(v); };
+            const float d = f16_to_f32(uint16_t(b[208] | (b[209] << 8)));
+            // All 64 thread roles, directly: the reference covers every weight regardless of which thread
+            // the shader would have assigned it to.
+            for (int tt = 0; tt < 64; ++tt) {
+                const int ip = tt / 32, il = tt - 32 * ip;
+                const int is = 8 * ip + il / 16;
+                const uint ql0 = b[64 * ip + il], ql32 = b[64 * ip + il + 32];
+                const uint qh = b[128 + 32 * ip + il];
+                const int c0 = int((ql0 & 0xF) | (((qh >> 0) & 3) << 4)) - 32;
+                const int c32 = int((ql32 & 0xF) | (((qh >> 2) & 3) << 4)) - 32;
+                const int c64 = int(((ql0 >> 4) | (((qh >> 4) & 3) << 4))) - 32;
+                const int c96 = int(((ql32 >> 4) | (((qh >> 6) & 3) << 4))) - 32;
+                const uint ob = (uint) (128 * ip + il);
+                const int idx[4] = {0, 32, 64, 96};
+                const int sc[4] = {sb(192 + is), sb(192 + is + 2), sb(192 + is + 4), sb(192 + is + 6)};
+                const int code[4] = {c0, c32, c64, c96};
+                for (int k = 0; k < 4; ++k) {
+                    const uint16_t want = ref_f16(d * float(sc[k]) * float(code[k]));
+                    const uint16_t gotv = (uint16_t) (got[(size_t) ib * QK_K + ob + (uint) idx[k]] & 0xFFFFu);
+                    if (gotv != want) {
+                        if (!seen) { first_at = (size_t) (ib * QK_K + ob + (uint) idx[k]); seen = true; }
+                        ++bad;
+                    }
+                }
+            }
+            continue;
+        }
         if (type == 23) {
             // IQ4_XS: d@0, scales_h@2, scales_l@4, qs@8.  The scale is six bits split across two fields and
             // biased by -32; the codes index kvalues_iq4nl rather than being used directly.
@@ -329,6 +369,11 @@ int main() {
     bad += run_case("iq_dequant_f16 IQ4_XS (1 block)", 1, 97, 23);
     bad += run_case("iq_dequant_f16 IQ4_XS (8 blocks)", 8, 101, 23);
     bad += run_case("iq_dequant_f16 IQ4_XS (256 blocks)", 256, 113, 23);
+    // Q6_K (type 14): the fourth type.  Its block is 210 bytes and NOT word-aligned, so the shader reads it
+    // through byte-level helpers; its scales are int8 and its six-bit codes are biased by -32.
+    bad += run_case("iq_dequant_f16 Q6_K (1 block)", 1, 127, 14);
+    bad += run_case("iq_dequant_f16 Q6_K (8 blocks)", 8, 131, 14);
+    bad += run_case("iq_dequant_f16 Q6_K (256 blocks)", 256, 137, 14);
 
     std::printf("pack_iq_dequant_vk_parity %s\n", bad ? "FAIL" : "PASS");
     return bad ? 1 : 0;

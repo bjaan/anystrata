@@ -103,6 +103,21 @@ float iq4nl(int i) {
     return float(k[i & 15]);
 }
 
+// Q6_K's byte-level accessors.  block_q6_K is 210 bytes and NOT word-aligned, so a uint-word read would
+// straddle into the next block; every access goes through these (mmvq_q6_k.comp's wb/w16/rsbyte pattern).
+uint q6_wb(uint base, uint B) {
+    const uint a = base + B;
+    return (bs.v[a >> 2u] >> (8u * (a & 3u))) & 0xFFu;
+}
+
+uint q6_w16(uint base, uint B) { return q6_wb(base, B) | (q6_wb(base, B + 1u) << 8u); }
+
+// scales[] is int8: sign-extend.
+int q6_rsbyte(uint base, uint B) {
+    const uint b = q6_wb(base, B);
+    return b >= 128u ? int(b) - 256 : int(b);
+}
+
 // Q5_K's two nibble readers.  The low nibble is ql & 0xF; the high nibble is ql >> 4.  Either way the FIFTH
 // bit comes from the qh plane and adds 16 when its mask bit is set (kernels.cu:2343-2347).
 float code_lo(uint base, int ql_byte, int qh_byte, int mask) {
@@ -246,6 +261,44 @@ void main() {
             const uint byte = (w >> (8u * uint(byte_i % 4))) & 0xFFu;
             store_half(out_base + uint(j), d * float(iq4nl(int(byte) & 0xF)));
             store_half(out_base + uint(j + 16), d * float(iq4nl(int(byte) >> 4)));
+        }
+    } else if (pc.ty == 14u) {
+        // --- Q6_K: kernels.cu:2408.  block_q6_K is 210 bytes and NOT word-aligned, so every access goes
+        // through byte-level helpers (mmvq_q6_k.comp's wb/w16/rsbyte pattern).  The field order is
+        // ql@0(128), qh@128(64), scales@192(16), d@208(2) — ggml-common.h:362-367.
+        //
+        // Each of llama.cpp's 64 thread roles runs at tid and tid+32; is = 8*ip + il/16 selects the scale,
+        // and the six-bit code is (ql & 0xF) | ((qh >> shift) & 3) << 4, biased by -32.
+        const uint q6_base = ibs * 210u;
+
+        const float d = f16_to_f32(q6_w16(q6_base, 208u));
+
+        for (int it = 0; it < 2; ++it) {
+            const int tt = tid + 32 * it;
+            const int ip = tt / 32;          // 0 or 1
+            const int il = tt - 32 * ip;     // 0..31
+            const int is = 8 * ip + il / 16;
+
+            const uint ql0 = q6_wb(q6_base, uint(64 * ip + il));
+            const uint ql32 = q6_wb(q6_base, uint(64 * ip + il + 32));
+            const uint qh = q6_wb(q6_base, uint(128u + 32u * uint(ip) + uint(il)));
+
+            // The four outputs use scales is, is+2, is+4, is+6 and four different qh bit positions.
+            const int sc0 = q6_rsbyte(q6_base, uint(192 + is));
+            const int sc2 = q6_rsbyte(q6_base, uint(192 + is + 2));
+            const int sc4 = q6_rsbyte(q6_base, uint(192 + is + 4));
+            const int sc6 = q6_rsbyte(q6_base, uint(192 + is + 6));
+
+            const int c0 = int((ql0 & 0xFu) | ((((qh >> 0) & 3u) << 4)) ) - 32;
+            const int c32 = int((ql32 & 0xFu) | ((((qh >> 2) & 3u) << 4))) - 32;
+            const int c64 = int(((ql0 >> 4) | ((((qh >> 4) & 3u) << 4)))) - 32;
+            const int c96 = int(((ql32 >> 4) | ((((qh >> 6) & 3u) << 4)))) - 32;
+
+            const uint out_base = ibs * 256u + uint(128 * ip + il);
+            store_half(out_base + 0u, d * float(sc0) * float(c0));
+            store_half(out_base + 32u, d * float(sc2) * float(c32));
+            store_half(out_base + 64u, d * float(sc4) * float(c64));
+            store_half(out_base + 96u, d * float(sc6) * float(c96));
         }
     } else {
         // The other types are NOT ported yet.  Refuse by name rather than decode wrong: the port's law
