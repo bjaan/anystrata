@@ -1,0 +1,75 @@
+// vulkan/src/pack/kernels/embedding_gather.comp — strata::kernels::embedding_gather_dev: dequantize the rows of
+// a quantized token embedding that the batch named.
+//
+// Line-by-line translation of src/kernels/cuda/verify_kernels.cu:556 embedding_gather_dev_kernel with its launcher
+// at :1498.
+//
+// WHY THIS IS REQUIRED: Qwen4-35B-A3B's token_embd.weight is IQ4_NL (measured from its GGUF header), so
+// prefill.cpp:2555 takes the QUANTIZED branch and calls this for every token. It was trapped, which ended the run.
+//
+//   const int t = blockIdx.y;  i = blockIdx.x*blockDim.x + threadIdx.x;  if (i >= n) return;
+//       -> dim3(ceil(n/256), n_tok): one block per 256 output elements, one grid-y per TOKEN. The launcher flattens
+//          both into x and the shader derives them — the rule kv_append, gdn_rec, qsa_decode_attn and
+//          qsa_block_scores each taught.
+//   token = tokens[t];  c = codes + token*row_codes;  sc = scales + token*row_groups;
+//       -> one row per token, addressed by its own code and scale strides.
+//   per_byte = 8 / code_bits;  mask = (1 << code_bits) - 1
+//   code = (c[i/per_byte] >> ((i%per_byte)*code_bits)) & mask
+//       -> the bit-packed code for element i. IQ4_NL is 4 bits, so per_byte is 2 and two elements share a byte.
+//   group = i / group_elems;  product = (code + code_bias) * scales[group]
+//       -> THE BIAS IS ADDED TO THE CODE BEFORE the scale multiply, not after. Adding it afterwards would scale the
+//          bias too — a systematic offset on every element.
+//   out[t*n + i] = product + (offsets ? offsets[group] : 0)
+//       -> the per-group offset is OPTIONAL; a null offsets pointer adds zero rather than reading garbage.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer CODES { uint v[]; } bc;   // the packed codes
+layout(std430, binding = 1) readonly buffer SCALES { float v[]; } bs;
+layout(std430, binding = 2) readonly buffer OFFSETS { float v[]; } bo; // optional
+layout(std430, binding = 3) readonly buffer TOKENS { int v[]; } bt;
+layout(std430, binding = 4) buffer OUT { float v[]; } by;
+
+layout(push_constant) uniform PC {
+    uint n;            // the row width
+    uint n_tok;        // tokens in this batch
+    uint code_bits;    // 4 for IQ4_NL
+    int  code_bias;    // added to the code BEFORE the scale multiply
+    uint group_elems;  // elements per scale/offset group
+    uint row_codes;    // bytes per token's codes
+    uint row_groups;   // scales (and offsets) per token
+    uint has_offsets;
+} pc;
+
+// A byte from a buffer bound as uints.
+uint code_byte(uint i) { return (bc.v[i >> 2u] >> (8u * (i & 3u))) & 0xFFu; }
+
+void main() {
+    // The launcher flattens dim3(ceil(n/256), n_tok) into x; both dimensions are derived here.
+    const uint groups_x = (pc.n + 255u) / 256u;
+    const uint t = gl_WorkGroupID.x / groups_x;
+    const uint gx = gl_WorkGroupID.x % groups_x;
+
+    if (t >= pc.n_tok) return;
+    const uint i = gx * 256u + gl_LocalInvocationID.x;
+    if (i >= pc.n) return;
+
+    const uint token = uint(bt.v[t]);
+    const uint code_base = token * pc.row_codes;
+    const uint scale_base = token * pc.row_groups;
+
+    // The bit-packed code: per_byte elements share one byte.
+    const uint per_byte = 8u / pc.code_bits;
+    const uint mask = (1u << pc.code_bits) - 1u;
+    const uint byte_i = code_base + i / per_byte;
+    const int code = int((code_byte(byte_i) >> ((i % per_byte) * pc.code_bits)) & mask);
+
+    const uint group = i / pc.group_elems;
+    // THE BIAS IS ADDED TO THE CODE BEFORE the scale multiply, not after.
+    const float product = float(code + int(pc.code_bias)) * bs.v[scale_base + group];
+
+    // The per-group offset is OPTIONAL: a null pointer adds zero rather than reading garbage.
+    by.v[t * pc.n + i] = (pc.has_offsets != 0u) ? (product + bo.v[scale_base + group]) : product;
+
+}

@@ -389,6 +389,9 @@ strata_vk_kernel(qsa_block_scores SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/k
 strata_vk_kernel(qsa_block_topk SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP qsa_block_topk.comp LAUNCHER src/pack/kernels/qsa_block_topk_vk.cpp)
 strata_vk_kernel(ple_ops SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP ple_ops.comp LAUNCHER src/pack/kernels/ple_ops_vk.cpp)
 strata_vk_kernel(s2_gemv_q8 SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP s2_gemv_q8.comp LAUNCHER src/pack/kernels/s2_gemv_q8_vk.cpp)
+strata_vk_kernel(embedding_gather SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP embedding_gather.comp LAUNCHER src/pack/kernels/embedding_gather_vk.cpp)
+# Phase 7.1: embedding_gather_dev — Qwen4's token_embd.weight is IQ4_NL (measured from its GGUF header), so
+# prefill.cpp:2555 takes the quantized branch and calls this for every token.
 # Phase 7.1: s2_gemv_q8 and quantize_q8_0 in one shader (pc.mode). ple_block calls them in sequence when the PLE
 # key is quantized — Qwen4's case, since its GGUF ships IQ quants.
 # Phase 7.1: the seven small kernels ple_block launches, in ONE shader selected by pc.mode — they share block_sum
@@ -1253,6 +1256,7 @@ set(VK_PACK_PORTED_KERNELS
   strata_vk_kernel_qsa_block_topk
   strata_vk_kernel_ple_ops
   strata_vk_kernel_s2_gemv_q8
+  strata_vk_kernel_embedding_gather
   strata_vk_kernel_gr_write_norm_rs
   strata_vk_kernel_gdn_rec)
 target_link_libraries(anystrata-pack-vk PRIVATE
@@ -1668,6 +1672,13 @@ add_executable(pack_s2_gemv_q8_vk_parity src/tests/pack_s2_gemv_q8_vk_parity.cpp
 target_include_directories(pack_s2_gemv_q8_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(pack_s2_gemv_q8_vk_parity PRIVATE strata_vk_kernel_s2_gemv_q8 strata_vk_runtime strata_vk_compat)
 add_test(NAME pack_s2_gemv_q8_vk_parity COMMAND pack_s2_gemv_q8_vk_parity)
+
+# Phase 7.1: embedding_gather_dev — BIT-EXACT. Both cases matter: without offsets a port ignoring has_offsets would
+# add the SCALES as offsets, since the launcher binds the scales in the offsets' place.
+add_executable(pack_embedding_gather_vk_parity src/tests/pack_embedding_gather_vk_parity.cpp)
+target_include_directories(pack_embedding_gather_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(pack_embedding_gather_vk_parity PRIVATE strata_vk_kernel_embedding_gather strata_vk_runtime strata_vk_compat)
+add_test(NAME pack_embedding_gather_vk_parity COMMAND pack_embedding_gather_vk_parity)
 
 # Phase 7.1: gr_write_norm_rs — R starts NON-ZERO because the update is an FMA onto the EXISTING value; a
 # zeroed buffer would hide whether the port accumulates or assigns.  Both runtime strides (inj_ld, ldx) are
