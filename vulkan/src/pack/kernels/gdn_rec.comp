@@ -1,0 +1,208 @@
+// vulkan/src/pack/kernels/gdn_rec.comp — strata::prefill::gdn_recurrence: the gated delta net's recurrence
+// over a prompt chunk, then its output norm.  TWO LAUNCHES OF ONE SHADER selected by pc.mode.
+//
+// This is the last substantial kernel in the prefill roster and it covers 30 of Qwen4-35B-A3B's 40 layers
+// (the rest are full attention), so it matters more than any kernel ported so far.
+//
+// Line-by-line translation of src/prefill/kernels.cu:485 gdn_rec_cols_kernel — the non-HIP default arm, which
+// is what this build takes (the WMMA and quad variants sit inside #if defined(__HIPCC__) at :2481-2530).
+// The launcher's own selection (:2533-2551) prefers gdn_rec_kh / gdn_rec_cols_pipe when STRATA_GDN_PIPELINE
+// is on; all three are documented as "the same bits", and this ports the plainest of them.
+//
+//   __shared__ float sk[S], sq[S], red[RG][CB];
+//   head = blockIdx.x / NCB,  cb = blockIdx.x % NCB
+//   c = threadIdx.x, rg = threadIdx.y, tid = rg*CB + c, col = cb*CB + c
+//       -> dim3(HV*NCB, dim3(CB, RG)) = (192, (32,4)): 192 blocks of 128 threads.  Each block owns ONE COLUMN
+//          RANGE (col) of ONE head, and RG=4 row groups split the S=128 state dimension RPG=32 ways per thread.
+//   s[RPG] loaded from state at stride HV*S
+//       -> THE STATE IS CARRIED ACROSS CALLS, exactly as gdn_conv's history is: written back at the end, read
+//          at the start of the next.  A port that skipped the write-back would be right for one prompt and
+//          wrong for the next.
+//   per token t:
+//     sq[tid] = ht[qh*S + tid];  sk[tid] = ht[HK*S + qh*S + tid]      // q and k rows staged to shared
+//     g = __expf(gate[t*HV + head])
+//     kv = sum_r fmaf(s[r], sk[rg*RPG + r], 0)                        // the state's dot with k
+//     red[rg][c] = kv; then kv_col = red[0]+red[1]+red[2]+red[3]      // a FOUR-WAY reduction, in that order
+//     delta = (ht[2*HK*S + head*S + col] - g*kv_col) * beta[t*HV+head]
+//     s[r] = fmaf(g, s[r], sk[rg*RPG+r]*delta);  o = fmaf(s[r], sq[rg*RPG+r], o)
+//     red[rg][c] = o; then oc_out[...] = (red[0]+..+red[3]) * rsqrtf(S)
+//       -> THE REDUCTION ORDER IS PART OF THE CONTRACT: two separate four-way sums, each written to shared and
+//          read back as an explicit red[0]+red[1]+red[2]+red[3].  A tree reduction or a different grouping
+//          changes the last bits.
+//       -> The state update is an FMA CHAIN over r: g*s[r] + sk*delta, accumulated in order.
+//   base[r*rs] = s[r]                                                  // the state write-back
+//
+// gdn_out_norm_kernel (:1837), the second launch:
+//   oc = y[t*HV*S + head*S + col];  sp = warp_sum(oc*oc)
+//   wsum[col>>5] = sp for lane 0; ss = wsum[0]+wsum[1]+wsum[2]+wsum[3]   // S=128 -> exactly 4 warps
+//   v = oc * rsqrtf(ss/S + eps) * gamma[col] * sigm(z[...])
+//   y16[t*ld16 + head*S + col] = hf(v)                                  // hf(), NOT hf_sat: no saturation
+//       -> ONE BLOCK PER (token, head) over S=128 threads.  The FP32 normalised value is NOT stored — the
+//          source comment says "nothing reads it" — so only the f16 image is written.
+//
+// S = 128, HK = 16, HV = 48, C = 10240 are Flash-Next's constants (kernels.cu:23); Qwen4-35B-A3B uses
+// different ones, so this does not fit that model's width.  Ported verbatim rather than retuned — recorded
+// here so the mismatch is visible rather than discovered later.
+#version 450
+
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+layout(local_size_x = 32, local_size_y = 4) in;   // dim3(CB=32, RG=4): kernels.cu:2549
+
+layout(std430, binding = 0) buffer STATE { float v[]; } bst;   // [RG*RPG][HV][S]: READ and WRITTEN
+layout(std430, binding = 1) readonly buffer H { float v[]; } bh;    // [T][C] the conv output
+layout(std430, binding = 2) readonly buffer GATE { float v[]; } bg;  // [T][HV]
+layout(std430, binding = 3) readonly buffer BETA { float v[]; } bb;  // [T][HV]
+layout(std430, binding = 4) readonly buffer Z { float v[]; } bz;     // [T][HV*S] the norm's gate
+layout(std430, binding = 5) readonly buffer GAMMA { float v[]; } bgam; // [S]
+layout(std430, binding = 6) buffer Y { float v[]; } by;               // [T][HV*S] the recurrence output
+layout(std430, binding = 7) buffer Y16 { uint v[]; } bh16;            // the f16 image (mode 1 only)
+
+// The shared tiles.  File scope: GLSL forbids `shared` in a nested scope.
+shared float sk_t[128];   // S
+shared float sq_t[128];   // S
+shared float red[4][32];  // [RG][CB]
+shared float wsum[4];     // the norm's per-warp partials
+
+layout(push_constant) uniform PC {
+    uint T;         // tokens in this chunk
+    uint mode;      // 0 = the recurrence, 1 = the output norm
+    uint S;         // state dimension (128)
+    uint HK;        // key heads (16)
+    uint HV;        // value heads (48)
+    uint C;         // conv width / h row stride (10240)
+    uint CB;        // columns per block (32)
+    uint NCB;       // column blocks per head (S/CB = 4)
+    uint RG;        // row groups (4)
+    uint RPG;       // state rows per thread (S/RG = 32)
+    uint ld16;      // y16's row stride (the launcher defaults it to HV*S when 0)
+    float eps;
+} pc;
+
+// warp_sum (:25): the xor tree 16,8,4,2,1.  The engine forces subgroup size 32.
+float warp_sum(float v) {
+    for (int o = 16; o > 0; o >>= 1) v += subgroupShuffleXor(v, o);
+    return v;
+}
+
+// sigm (:43): CUDA's FAST intrinsic __expf.  GLSL has no fast-exp and exp() is accurate.
+float sigm(float x) { return 1.0 / (1.0 + exp(-x)); }
+
+// f32 -> f16 bits, RNE (:44 hf()).  A NaN is exponent-field 0xFF with a nonzero mantissa (0x7E00);
+// anything past the range overflows to infinity (0x7C00).
+uint f16_bits(float f) {
+    const uint b = floatBitsToUint(f);
+    const uint sign = (b >> 16u) & 0x8000u;
+    int exp = int((b >> 23u) & 0xFFu) - 127 + 15;
+    uint man = b & 0x7FFFFFu;
+    if (((b >> 23u) & 0xFFu) == 0xFFu && man != 0u) return sign | 0x7E00u;
+    if (exp >= 31) return sign | 0x7C00u;
+    if (exp <= 0) {
+        man |= 0x800000u;
+        const uint sh = uint(1 - exp) + 13u;
+        uint h = (sh >= 32u) ? 0u : (man >> sh);
+        const uint rem = (sh >= 32u) ? 0u : (man & ((1u << sh) - 1u));
+        if (sh < 32u && (rem > (1u << (sh - 1u)) || (rem == (1u << (sh - 1u)) && (h & 1u) != 0u))) h++;
+        return sign | h;
+    }
+    uint hman = man >> 13u;
+    const uint rem = man & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hman & 1u) != 0u)) {
+        hman++;
+        if (hman == 0x400u) { hman = 0u; exp++; if (exp >= 31) return sign | 0x7C00u; }
+    }
+    return sign | (uint(exp) << 10u) | hman;
+}
+
+void main() {
+    const uint c = gl_LocalInvocationID.x;   // 0..CB-1
+    const uint rg = gl_LocalInvocationID.y;  // 0..RG-1
+    const uint tid = rg * pc.CB + c;
+
+    if (pc.mode == 0u) {
+        // --- the recurrence: kernels.cu:485 ---
+        const uint blk = gl_WorkGroupID.x;
+        const uint head = blk / pc.NCB;
+        const uint cb = blk % pc.NCB;
+        const uint col = cb * pc.CB + c;
+        const uint qh = head % pc.HK;
+
+        // The state rows this thread owns, at stride HV*S.
+        float s[32];   // RPG is a push constant; 32 covers S/RG for S=128,RG=4
+        const uint rs = pc.HV * pc.S;
+        const uint row0 = rg * 32u;  // RPG
+        for (uint r = 0u; r < pc.RPG; ++r) s[r] = bst.v[(row0 + r) * rs + head * pc.S + col];
+
+        for (uint t = 0u; t < pc.T; ++t) {
+            const uint ht_base = t * pc.C;
+            barrier();
+            // Stage the q and k rows to shared.  Only the first S threads participate.
+            if (tid < pc.S) {
+                sq_t[tid] = bh.v[ht_base + qh * pc.S + tid];
+                sk_t[tid] = bh.v[ht_base + pc.HK * pc.S + qh * pc.S + tid];
+            }
+            barrier();
+
+            const float g = exp(bg.v[t * pc.HV + head]);   // __expf on CUDA; GLSL's exp is accurate
+
+            // The state's dot with k, per row group.
+            float kv = 0.0;
+            for (uint r = 0u; r < pc.RPG; ++r) kv = fma(s[r], sk_t[rg * pc.RPG + r], kv);
+            red[rg][c] = kv;
+            barrier();
+            // A FOUR-WAY reduction in that explicit order — the fold is part of the contract.
+            const float kv_col = red[0][c] + red[1][c] + red[2][c] + red[3][c];
+
+            const float delta = (bh.v[ht_base + 2u * pc.HK * pc.S + head * pc.S + col] - g * kv_col) *
+                                bb.v[t * pc.HV + head];
+
+            // The state update: an FMA CHAIN over r, in order.
+            float o = 0.0;
+            for (uint r = 0u; r < pc.RPG; ++r) {
+                s[r] = fma(g, s[r], sk_t[rg * pc.RPG + r] * delta);
+                o = fma(s[r], sq_t[rg * pc.RPG + r], o);
+            }
+            barrier();
+            red[rg][c] = o;
+            barrier();
+            if (rg == 0u)
+                by.v[t * pc.HV * pc.S + head * pc.S + col] =
+                    (red[0][c] + red[1][c] + red[2][c] + red[3][c]) * inversesqrt(float(pc.S));
+        }
+
+        // THE STATE WRITE-BACK: the next call continues from these rows.
+        for (uint r = 0u; r < pc.RPG; ++r) bst.v[(row0 + r) * rs + head * pc.S + col] = s[r];
+    } else {
+        // --- the output norm: kernels.cu:1837, one block per (token, head) over S threads ---
+        // CUDA launches dim3(T, HV); vk::kernel_launch_sized_rw is 1-D only, so the launcher flattens the grid
+        // into x and this DERIVES both.  Reading gl_WorkGroupID.y here would leave it permanently 0 — every
+        // block would normalise head 0 and the other 47 heads would keep their initial contents.  That is the
+        // same mistake kv_append made, and the same fix: derive the dimensions from the flat index.
+        const uint blk = gl_WorkGroupID.x;
+        const uint t = blk / pc.HV;
+        const uint head = blk % pc.HV;
+
+        // THIS ARM NEEDS S=128 COLUMNS, but the workgroup is (32,4) because the recurrence arm requires that
+        // shape.  CUDA launches gdn_out_norm_kernel with 128 threads in x (__launch_bounds__(S)); here the same
+        // 128 threads are expressed as c + rg*32, which is the identical linear index.  Using `c` alone would
+        // normalise only the first 32 of a head's 128 columns and leave the rest at their initial contents —
+        // measured: every image element wrong, with y and state (the recurrence arm) unaffected.
+        const uint col = c + rg * 32u;
+        const uint at = t * pc.HV * pc.S + head * pc.S + col;
+        const float oc = by.v[at];
+
+        // warp_sum over each of the 4 warps: with (32,4) the warp is a row group, so the reduction covers
+        // 32 columns at a time and the four partials below sum to all 128.
+        float sp = warp_sum(oc * oc);
+        if ((c & 31u) == 0u) wsum[rg] = sp;
+        barrier();
+        // S = 128 is exactly 4 warps, so the four partials are all of them.
+        const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+
+        const float v = oc * inversesqrt(ss / float(pc.S) + pc.eps) * bgam.v[col] *
+                        sigm(bz.v[t * pc.HV * pc.S + head * pc.S + col]);
+        // hf(), NOT hf_sat: no saturation.  The FP32 normalised value is NOT stored — "nothing reads it".
+        bh16.v[t * pc.ld16 + head * pc.S + col] = f16_bits(v);
+    }
+}

@@ -381,6 +381,11 @@ strata_vk_kernel(swiglu_interleaved SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack
 strata_vk_kernel(kv_append SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP kv_append.comp LAUNCHER src/pack/kernels/kv_append_vk.cpp)
 strata_vk_kernel(gr_mix_r SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_mix_r.comp LAUNCHER src/pack/kernels/gr_mix_r_vk.cpp)
 strata_vk_kernel(gr_write_norm_rs SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_write_norm_rs.comp LAUNCHER src/pack/kernels/gr_write_norm_rs_vk.cpp)
+strata_vk_kernel(gdn_rec SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gdn_rec.comp LAUNCHER src/pack/kernels/gdn_rec_vk.cpp)
+# Phase 7.1: gdn_recurrence (kernels.cu:485 cols + :1837 out_norm) — the gated delta net's recurrence, TWO
+# LAUNCHES OF ONE SHADER by pc.mode.  THE STATE IS CARRIED ACROSS CALLS like gdn_conv's history.  The reduction
+# is two explicit four-way sums in shared memory, not a tree -- the fold order is part of the contract.
+# Covers 30 of Qwen4's 40 layers.
 # Phase 7.1: gr_write_norm_rs (kernels.cu:172) — gr_write AND gr_norm_rs fused into ONE pass over R: the FMA
 # lands on the existing value, which is KEPT IN A REGISTER so pass 2 never re-reads R.  Same thread mapping and
 # block_sum as the two individual kernels, so rs and the image are the same bits (:168).
@@ -1198,7 +1203,8 @@ set(VK_PACK_PORTED_KERNELS
   strata_vk_kernel_swiglu_interleaved
   strata_vk_kernel_kv_append
   strata_vk_kernel_gr_mix_r
-  strata_vk_kernel_gr_write_norm_rs)
+  strata_vk_kernel_gr_write_norm_rs
+  strata_vk_kernel_gdn_rec)
 target_link_libraries(anystrata-pack-vk PRIVATE
   ${VK_PACK_PORTED_KERNELS}
   strata_vk_pack_gemm
@@ -1552,6 +1558,14 @@ add_executable(pack_gr_write_norm_rs_vk_parity src/tests/pack_gr_write_norm_rs_v
 target_include_directories(pack_gr_write_norm_rs_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(pack_gr_write_norm_rs_vk_parity PRIVATE strata_vk_kernel_gr_write_norm_rs strata_vk_runtime strata_vk_compat)
 add_test(NAME pack_gr_write_norm_rs_vk_parity COMMAND pack_gr_write_norm_rs_vk_parity)
+
+# Phase 7.1: gdn_recurrence — the STATE case is the point: two calls on the same state buffer, since a port
+# that ignored the write-back passes a single-call test and fails here.  The state starts NON-ZERO for the same
+# reason as gr_write's.  Images allow two ulps of FP16 (a tie plus a last-bit shift from __expf vs exp()).
+add_executable(pack_gdn_rec_vk_parity src/tests/pack_gdn_rec_vk_parity.cpp)
+target_include_directories(pack_gdn_rec_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(pack_gdn_rec_vk_parity PRIVATE strata_vk_kernel_gdn_rec strata_vk_runtime strata_vk_compat)
+add_test(NAME pack_gdn_rec_vk_parity COMMAND pack_gdn_rec_vk_parity)
 
 add_executable(ik2_conv4_vk_parity src/tests/ik2_conv4_vk_parity.cpp)
 target_include_directories(ik2_conv4_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)

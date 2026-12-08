@@ -49,7 +49,7 @@ PORTED = {"strata::prefill::rms_rows", "strata::prefill::to_f16", "strata::prefi
           "strata::prefill::round_f16", "strata::prefill::to_bf16", "strata::prefill::f16_to_f32_wide",
           "strata::prefill::copy_f32_wide", "strata::prefill::sums_to_f16", "strata::prefill::gate_attn",
           "strata::prefill::split_q", "strata::prefill::swiglu_pair", "strata::prefill::gather_rows16",
-          "strata::prefill::moe_combine", "strata::prefill::rope", "strata::prefill::gdn_gates", "strata::prefill::gdn_conv", "strata::prefill::gr_silu", "strata::prefill::gr_norm", "strata::prefill::gr_mix", "strata::prefill::gr_broadcast", "strata::prefill::gr_write", "strata::prefill::gr_norm_rs", "strata::prefill::route", "strata::prefill::swiglu_interleaved", "strata::prefill::kv_append", "strata::prefill::gr_mix_r", "strata::prefill::gr_write_norm_rs"}
+          "strata::prefill::moe_combine", "strata::prefill::rope", "strata::prefill::gdn_gates", "strata::prefill::gdn_conv", "strata::prefill::gr_silu", "strata::prefill::gr_norm", "strata::prefill::gr_mix", "strata::prefill::gr_broadcast", "strata::prefill::gr_write", "strata::prefill::gr_norm_rs", "strata::prefill::route", "strata::prefill::swiglu_interleaved", "strata::prefill::kv_append", "strata::prefill::gr_mix_r", "strata::prefill::gr_write_norm_rs", "strata::prefill::gdn_recurrence"}
 
 CLANG = os.environ.get("CLANGXX", "clang++")
 INCLUDES = ["-I", os.path.join(ROOT, "vulkan", "include", "strata", "vulkan_compat"),
