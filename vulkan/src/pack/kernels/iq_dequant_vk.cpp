@@ -29,10 +29,15 @@ const vk::Kernel& pl_iq_dequant() {
 // The types this build decodes.  Q4_K only for now; the rest are recorded so the refusal names what is missing.
 // Q4_K (12) and Q5_K (13): the two types Qwen4-35B-A3B's UD-Q4_K_M uses for its experts.  IQ4_XS (23) and
 // Q6_K (14) are still unported and refuse by name.
-bool type_ported(int t) { return t == 12 || t == 13; }
+bool type_ported(int t) { return t == 12 || t == 13 || t == 23; }
 
 // The block size in bytes: Q4_K is 144, Q5_K is 176 (dm@0 + scales@12 + qh@32 + qs@128).
-int64_t block_bytes(int t) { return t == 13 ? 176 : 144; }
+int64_t block_bytes(int t) {
+    // Q4_K 144, Q5_K 176 (the extra qh plane), IQ4_XS 136 (d@0 + scales_h@2 + scales_l@4 + qs@8).
+    if (t == 13) return 176;
+    if (t == 23) return 136;
+    return 144;
+}
 }  // namespace
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale) {
@@ -45,7 +50,7 @@ void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stre
         return;
     }
     if (!type_ported(t)) {
-        std::fprintf(stderr, "iq_dequant_f16: type %d is not ported to Vulkan yet (only Q4_K=12 is)\n", t);
+        std::fprintf(stderr, "iq_dequant_f16: type %d is not ported to Vulkan yet (Q4_K=12, Q5_K=13 and IQ4_XS=23 are)\n", t);
         strata::vk_engine::missing("strata::kernels::iq_dequant_f16 (type not ported)");
         return;
     }

@@ -92,10 +92,15 @@ float f16_to_f32(uint16_t h) {
 }
 
 constexpr int64_t Q5_BLOCK_BYTES = 176;   // dm@0(4) + scales@4(12) + qh@16(32) + qs@48(128)
+constexpr int64_t IQ4XS_BLOCK_BYTES = 136; // d@0(2) + scales_h@2(2) + scales_l@4(4) + qs@8(128)
+
+// kvalues_iq4nl (ggml-common.h:1120).
+static const int kIQ4NL[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 
 int run_case(const char* name, int64_t n_blocks, uint32_t seed, int type = 12) {
     const int64_t n = n_blocks * QK_K;
-    const int64_t bbytes = type == 13 ? Q5_BLOCK_BYTES : BLOCK_BYTES;
+    const int64_t bbytes = type == 13 ? Q5_BLOCK_BYTES
+                         : type == 23 ? IQ4XS_BLOCK_BYTES : BLOCK_BYTES;
     std::mt19937 rng(seed);
     std::uniform_int_distribution<int> byte_d(0, 255);
 
@@ -116,6 +121,14 @@ int run_case(const char* name, int64_t n_blocks, uint32_t seed, int type = 12) {
         if (type == 13) {
             for (int i = 0; i < 32; ++i) b[16 + i] = uint8_t(byte_d(rng));    // qh
             for (int i = 0; i < 128; ++i) b[48 + i] = uint8_t(byte_d(rng));   // qs
+        } else if (type == 23) {
+            // d@0(2) scales_h@2(2) scales_l@4(4) qs@8(128).  Use a representable half for d.
+            const uint16_t hd = ref_f16(0.05f + 0.01f * float(ib % 4));
+            b[0] = uint8_t(hd & 0xFF); b[1] = uint8_t(hd >> 8);
+            const uint16_t sh = uint16_t(byte_d(rng) | (byte_d(rng) << 8));
+            b[2] = uint8_t(sh & 0xFF); b[3] = uint8_t(sh >> 8);
+            for (int i = 0; i < 4; ++i) b[4 + i] = uint8_t(byte_d(rng));      // scales_l
+            for (int i = 0; i < 128; ++i) b[8 + i] = uint8_t(byte_d(rng));    // qs
         } else {
             for (int i = 0; i < 128; ++i) b[16 + i] = uint8_t(byte_d(rng));   // qs
         }
@@ -145,6 +158,34 @@ int run_case(const char* name, int64_t n_blocks, uint32_t seed, int type = 12) {
         const uint8_t* b = blob.data() + (size_t) ib * (size_t) bbytes;
         const float dall = f16_to_f32(uint16_t(b[0] | (b[1] << 8)));
         const float dmin = f16_to_f32(uint16_t(b[2] | (b[3] << 8)));
+        if (type == 23) {
+            // IQ4_XS: d@0, scales_h@2, scales_l@4, qs@8.  The scale is six bits split across two fields and
+            // biased by -32; the codes index kvalues_iq4nl rather than being used directly.
+            const float dh = f16_to_f32(uint16_t(b[0] | (b[1] << 8)));
+            const uint16_t sh = uint16_t(b[2] | (b[3] << 8));
+            for (int tid = 0; tid < 32; ++tid) {
+                // `grp`, NOT `ib`: the outer loop's `ib` is the BLOCK index, and shadowing it here made every
+                // block compare against block 0's output — block 0 passed and every later block failed.
+                const int il = tid / 8, grp = tid % 8;
+                const int lo_nib = b[4 + grp / 2] & 0xF;   // CUDA reads scales_l[ib/2], then the low nibble
+                const int hi_bits = (sh >> (2 * grp)) & 3;
+                const float d = dh * float((lo_nib | (hi_bits << 4)) - 32);
+                for (int j = 0; j < 4; ++j) {
+                    const uint8_t q = b[8 + 16 * grp + 4 * il + j];
+                    const int oi_lo = 32 * grp + 4 * il + j;
+                    const int oi_hi = oi_lo + 16;
+                    const uint16_t wlo = ref_f16(d * float(kIQ4NL[q & 0xF]));
+                    const uint16_t whi = ref_f16(d * float(kIQ4NL[q >> 4]));
+                    const uint16_t glo = (uint16_t) (got[(size_t) ib * QK_K + oi_lo] & 0xFFFFu);
+                    const uint16_t ghi = (uint16_t) (got[(size_t) ib * QK_K + oi_hi] & 0xFFFFu);
+                    if (glo != wlo || ghi != whi) {
+                        if (!seen) { first_at = (size_t) (ib * QK_K + oi_lo); seen = true; }
+                        ++bad;
+                    }
+                }
+            }
+            continue;
+        }
         if (type == 13) {
             // Q5_K: the loop strides twice per thread and the FIFTH bit comes from the qh plane at byte 16.
             const uint8_t* qh = b + 16;
@@ -283,6 +324,11 @@ int main() {
     bad += run_case("iq_dequant_f16 Q5_K (1 block)", 1, 53, 13);
     bad += run_case("iq_dequant_f16 Q5_K (8 blocks)", 8, 67, 13);
     bad += run_case("iq_dequant_f16 Q5_K (256 blocks)", 256, 79, 13);
+    // IQ4_XS (type 23): the third type Qwen4-35B-A3B's UD-Q4_K_M uses.  Its scale is six bits split across
+    // scales_l and scales_h and biased by -32; its codes index kvalues_iq4nl.
+    bad += run_case("iq_dequant_f16 IQ4_XS (1 block)", 1, 97, 23);
+    bad += run_case("iq_dequant_f16 IQ4_XS (8 blocks)", 8, 101, 23);
+    bad += run_case("iq_dequant_f16 IQ4_XS (256 blocks)", 256, 113, 23);
 
     std::printf("pack_iq_dequant_vk_parity %s\n", bad ? "FAIL" : "PASS");
     return bad ? 1 : 0;
