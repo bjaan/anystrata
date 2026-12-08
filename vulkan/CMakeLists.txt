@@ -378,6 +378,10 @@ strata_vk_kernel(gr_broadcast SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kerne
 strata_vk_kernel(gr_write SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_write.comp LAUNCHER src/pack/kernels/gr_write_vk.cpp)
 strata_vk_kernel(gr_norm_rs SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_norm_rs.comp LAUNCHER src/pack/kernels/gr_norm_rs_vk.cpp)
 strata_vk_kernel(swiglu_interleaved SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP swiglu_interleaved.comp LAUNCHER src/pack/kernels/swiglu_interleaved_vk.cpp)
+strata_vk_kernel(kv_append SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP kv_append.comp LAUNCHER src/pack/kernels/kv_append_vk.cpp)
+# Phase 7.1: kv_append (kernels.cu:2040) — write a prompt's K/V into the cache as fp16 OR int8-quantised.
+# dim3(T,2,8) with 64 threads; z encodes BOTH the group (z>>1) and K-vs-V (z&1).  TWO DIFFERENT ROW INDEXES:
+# the device pool is PAGED via the page table, the host/staging mirrors are contiguous.  21 bindings.
 # Phase 7.1: swiglu_interleaved (kernels.cu:1919) — SwiGLU over an INTERLEAVED gate/up buffer [n][1280]
 # (gate at 2k, up at 2k+1), where swiglu_pair takes two separate [n][640] buffers.  Saturating f16 via
 # hf_sat.  The 640 is Flash-Next's n_ff; Qwen4 uses 512.
@@ -1183,7 +1187,8 @@ set(VK_PACK_PORTED_KERNELS
   strata_vk_kernel_gr_write
   strata_vk_kernel_gr_norm_rs
   strata_vk_kernel_route
-  strata_vk_kernel_swiglu_interleaved)
+  strata_vk_kernel_swiglu_interleaved
+  strata_vk_kernel_kv_append)
 target_link_libraries(anystrata-pack-vk PRIVATE
   ${VK_PACK_PORTED_KERNELS}
   strata_vk_pack_gemm
@@ -1512,6 +1517,15 @@ add_executable(pack_swiglu_interleaved_vk_parity src/tests/pack_swiglu_interleav
 target_include_directories(pack_swiglu_interleaved_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(pack_swiglu_interleaved_vk_parity PRIVATE strata_vk_kernel_swiglu_interleaved strata_vk_runtime strata_vk_compat)
 add_test(NAME pack_swiglu_interleaved_vk_parity COMMAND pack_swiglu_interleaved_vk_parity)
+
+# Phase 7.1: kv_append — the page table is NON-IDENTITY so a port conflating the paged device row with the
+# contiguous host row writes to the wrong place visibly rather than coincidentally.  Both output paths are
+# covered (fp16 hf() vs int8 per-group scales), plus the all-zero group where sf = 0 and CUDA's guard keeps
+# the codes at 0 instead of NaN.
+add_executable(pack_kv_append_vk_parity src/tests/pack_kv_append_vk_parity.cpp)
+target_include_directories(pack_kv_append_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(pack_kv_append_vk_parity PRIVATE strata_vk_kernel_kv_append strata_vk_runtime strata_vk_compat)
+add_test(NAME pack_kv_append_vk_parity COMMAND pack_kv_append_vk_parity)
 
 add_executable(ik2_conv4_vk_parity src/tests/ik2_conv4_vk_parity.cpp)
 target_include_directories(ik2_conv4_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)

@@ -1,0 +1,206 @@
+// vulkan/src/pack/kernels/kv_append.comp — strata::prefill::kv_append: write a prompt's K and V into the
+// KV cache, either as fp16 or quantised to int8 with a per-64-value scale.
+//
+// Line-by-line translation of src/prefill/kernels.cu:2040 kv_append_kernel with its launcher at :2309.
+// This is the most structurally involved kernel in the port: a 3-D grid, TWO mutually exclusive output
+// paths, and a warp reduction feeding a quantisation scale.
+//
+//   const int64_t t = blockIdx.x;                       // the token within the prompt chunk
+//   const int kvh = blockIdx.y, g = blockIdx.z >> 1;    // kv head, and 64-value group
+//   const bool is_v = (blockIdx.z & 1) != 0;            // K or V: the low bit of z selects
+//   const int d = g * 64 + threadIdx.x;                 // 64 threads per group
+//       -> dim3(T, 2, 8) with 64 threads: z encodes BOTH the head group (z>>1) and K-vs-V (z&1), so 8 z
+//          values are 4 groups x {K,V}.  A port that read z as a plain group index would write V over K.
+//   x = (is_v ? V : K)[t*512 + kvh*256 + d]
+//       -> 512 floats per token across 2 kv heads of 256 dims each.
+//   page = table[pos / page_size];
+//   row    = (page*2 + kvh)*page_size + pos % page_size;      // the DEVICE pool's row, via the page table
+//   row_id = ((pos/page_size)*2 + kvh)*page_size + pos % page_size;   // the HOST/stage row, WITHOUT paging
+//       -> TWO DIFFERENT ROW INDEXES.  The device pool is paged (row goes through `page`), while the host
+//          and staging copies are contiguous (row_id does not).  A negative page means "not resident": the
+//          device write is skipped but the host copy still happens.  Conflating the two would either read
+//          out of bounds or silently drop the host tier.
+//
+//   if (k_pool != nullptr) { ... hf(x) ... return; }
+//       -> THE FP16 PATH: store hf(x) — the NON-saturating encoder (:44), NOT hf_sat.  An overflow here
+//          becomes an infinity, which is CUDA's behaviour.  Then RETURN: the two paths are exclusive.
+//   else { warp-max of |x|; amax = max over the 2 warps; sb = hf(amax/127); q = clamp(round(x/sf), -127, 127) }
+//       -> THE INT8 PATH: a per-group scale.  The reduction is a warp xor tree then fmax of the two warp
+//          maxima (64 threads = 2 warps).  `sf` is the DEQUANTISED scale — hf(amax/127) rounded to f16 and
+//          read back — so the codes are consistent with the scale actually stored, not with amax/127 in
+//          full precision.  Using amax/127 directly would make q and sb disagree.
+//       -> `if (sf > 0.0f)`: a group of all zeros has amax 0, so dividing by sf = 0 would give NaN.  The
+//          guard leaves q at 0, which dequantises back to 0 — correct for an all-zero group.
+//       -> Only thread 0 writes the scale, once per (row, group).
+#version 450
+
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+layout(local_size_x = 64) in;   // 64 threads: one 64-value group (kernels.cu:2313)
+
+layout(std430, binding = 0) readonly buffer K { float v[]; } bk;    // [T][512]
+layout(std430, binding = 1) readonly buffer V { float v[]; } bv;    // [T][512]
+layout(std430, binding = 2) readonly buffer TABLE { int v[]; } bt;  // page table
+
+layout(std430, binding = 3) buffer KPOOL { uint v[]; } kp;          // fp16 path: device pool
+layout(std430, binding = 4) buffer VPOOL { uint v[]; } vp;
+layout(std430, binding = 5) buffer KQ { int v[]; } kq;              // int8 path: codes
+layout(std430, binding = 6) buffer VQ { int v[]; } vq;
+layout(std430, binding = 7) buffer KSCALE { uint v[]; } ks;         // int8 path: fp16 scale per group
+layout(std430, binding = 8) buffer VSCALE { uint v[]; } vs;
+
+// The host and staging mirrors.  Each is a set of optional buffers; absent ones bind K in their place with
+// a flag clearing the write (the dummy-binding rule used throughout this port).
+layout(std430, binding = 9) buffer HOST_KP { uint v[]; } hkp;
+layout(std430, binding = 10) buffer HOST_VP { uint v[]; } hvp;
+layout(std430, binding = 11) buffer HOST_KQ { int v[]; } hkq;
+layout(std430, binding = 12) buffer HOST_VQ { int v[]; } hvq;
+layout(std430, binding = 13) buffer HOST_KS { uint v[]; } hks;
+layout(std430, binding = 14) buffer HOST_VS { uint v[]; } hvs;
+layout(std430, binding = 15) buffer STG_KP { uint v[]; } skp;
+layout(std430, binding = 16) buffer STG_VP { uint v[]; } svp;
+layout(std430, binding = 17) buffer STG_KQ { int v[]; } skq;
+layout(std430, binding = 18) buffer STG_VQ { int v[]; } svq;
+layout(std430, binding = 19) buffer STG_KS { uint v[]; } sks;
+layout(std430, binding = 20) buffer STG_VS { uint v[]; } svs;
+
+// The reduction buffer: 64 threads are 2 warps.  File scope — GLSL forbids `shared` in a nested scope.
+shared float wm[2];
+
+// GLSL ES has no int64_t.  Positions and page sizes are uint here: CUDA uses int64_t, but every value
+// this kernel sees (a token position within a context, a page size) is far below 2^31, so the uint
+// arithmetic gives identical results.  Recorded rather than silently narrowed.
+layout(push_constant) uniform PC {
+    uint pos0;           // the prompt's starting position
+    uint page_size;
+    uint T;              // tokens in this chunk
+    uint has_pool;       // fp16 path (k_pool != nullptr in CUDA)
+    uint has_host;       // host mirrors present
+    uint has_stage;      // staging mirrors present
+} pc;
+
+// f32 -> f16 bits, RNE (:44 hf()).  A NaN is exponent-field 0xFF with a nonzero mantissa (0x7E00);
+// anything past the range overflows to infinity (0x7C00).
+uint f16_bits(float f) {
+    const uint b = floatBitsToUint(f);
+    const uint sign = (b >> 16u) & 0x8000u;
+    int exp = int((b >> 23u) & 0xFFu) - 127 + 15;
+    uint man = b & 0x7FFFFFu;
+    if (((b >> 23u) & 0xFFu) == 0xFFu && man != 0u) return sign | 0x7E00u;
+    if (exp >= 31) return sign | 0x7C00u;
+    if (exp <= 0) {
+        man |= 0x800000u;
+        const uint sh = uint(1 - exp) + 13u;
+        uint h = (sh >= 32u) ? 0u : (man >> sh);
+        const uint rem = (sh >= 32u) ? 0u : (man & ((1u << sh) - 1u));
+        if (sh < 32u && (rem > (1u << (sh - 1u)) || (rem == (1u << (sh - 1u)) && (h & 1u) != 0u))) h++;
+        return sign | h;
+    }
+    uint hman = man >> 13u;
+    const uint rem = man & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hman & 1u) != 0u)) {
+        hman++;
+        if (hman == 0x400u) { hman = 0u; exp++; if (exp >= 31) return sign | 0x7C00u; }
+    }
+    return sign | (uint(exp) << 10u) | hman;
+}
+
+float f16_to_f32(uint h) {
+    const uint sign = (h & 0x8000u) << 16u;
+    const uint exp = (h >> 10u) & 0x1Fu;
+    const uint man = h & 0x3FFu;
+    if (exp == 0u) {
+        if (man == 0u) return uintBitsToFloat(sign);
+        uint m = man << 22u;
+        uint shift = 0u;
+        for (uint k = 0u; k < 10u; ++k) {           // BOUNDED: man is 10 bits
+            if ((m & 0x40000000u) != 0u) break;
+            m <<= 1u;
+            ++shift;
+        }
+        const int e = (1 - 15) - int(shift);
+        m &= 0x7FFFFFu;
+        return uintBitsToFloat(sign | (uint(e + 127) << 23u) | m);
+    }
+    if (exp == 0x1Fu) return uintBitsToFloat(sign | 0x7F800000u | (man << 13u));
+    return uintBitsToFloat(sign | ((exp - 15u + 127u) << 23u) | (man << 13u));
+}
+
+// Round-to-nearest-even for the int8 code, matching __float2int_rn.
+int rint_i(float x) {
+    const float r = round(x);
+    // Ties to even: round() in GLSL is half-away-from-zero, __float2int_rn is half-to-even.
+    if (abs(x - r) == 0.5) {
+        const int lo = int(floor(x));
+        return (lo % 2 == 0) ? lo : lo + 1;
+    }
+    return int(r);
+}
+
+void main() {
+    // CUDA launches dim3(T, 2, 8); vk::kernel_launch_sized_rw is 1-D only, so the launcher flattens the grid
+    // into x and this DERIVES all three.  Reading gl_WorkGroupID.y/.z here would leave them permanently 0 —
+    // only kvh=0, group 0 and K would ever run, and the rest of the pool would keep its initial contents.
+    // That is exactly what happened on the first build: every unfilled slot came back as the test's fill pattern.
+    const uint blk = gl_WorkGroupID.x;
+    const uint t = blk / 16u;          // 2 kv heads x 8 z-values per token
+    const uint rem = blk % 16u;
+    const uint kvh = rem / 8u;         // 0 or 1
+    const uint z = rem % 8u;
+    const uint g = z >> 1u;            // the 64-value group
+    const bool is_v = (z & 1u) != 0u;  // K or V: the LOW BIT of z
+
+    const uint d = g * 64u + gl_LocalInvocationID.x;
+    float x;
+    if (is_v) x = bv.v[t * 512u + kvh * 256u + d];
+    else x = bk.v[t * 512u + kvh * 256u + d];
+
+    const uint pos = pc.pos0 + t;
+    const uint page = uint(bt.v[pos / pc.page_size]);
+    // TWO DIFFERENT ROW INDEXES: the device pool is PAGED, the host/stage copies are contiguous.
+    const uint row = (page * 2u + kvh) * pc.page_size + pos % pc.page_size;
+    const uint row_id = ((pos / pc.page_size) * 2u + kvh) * pc.page_size + pos % pc.page_size;
+
+    if (pc.has_pool != 0u) {
+        // THE FP16 PATH: hf(), the NON-saturating encoder.  Then RETURN — the paths are exclusive.
+        const uint h = f16_bits(x);
+        // GLSL cannot select between two buffer blocks with ?:, so each write is an explicit branch.
+        if (page >= 0) { if (is_v) vp.v[row * 256u + d] = h; else kp.v[row * 256u + d] = h; }
+        if (pc.has_host != 0u) { if (is_v) hvp.v[row_id * 256u + d] = h; else hkp.v[row_id * 256u + d] = h; }
+        if (pc.has_stage != 0u) { if (is_v) svp.v[row_id * 256u + d] = h; else skp.v[row_id * 256u + d] = h; }
+        return;
+    }
+
+    // THE INT8 PATH: a per-group scale from the group's max |x|.
+    float a = abs(x);
+    for (int o = 16; o > 0; o >>= 1) a = max(a, subgroupShuffleXor(a, o));
+    if ((gl_LocalInvocationID.x & 31u) == 0u) wm[gl_LocalInvocationID.x >> 5u] = a;
+    barrier();
+    const float amax = max(wm[0], wm[1]);   // 64 threads = 2 warps
+
+    const uint sb = f16_bits(amax / 127.0);
+    // sf is the DEQUANTISED scale — hf(amax/127) rounded to f16 and read back — so the codes agree with
+    // the scale actually stored rather than with amax/127 in full precision.
+    const float sf = f16_to_f32(sb);
+    int q = 0;
+    // An all-zero group has amax 0; dividing by sf = 0 would give NaN, so the guard leaves q at 0, which
+    // dequantises back to 0 — correct for that group.
+    if (sf > 0.0) {
+        q = rint_i(x / sf);
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    }
+
+    if (page >= 0) {
+        if (is_v) vq.v[row * 256u + d] = q; else kq.v[row * 256u + d] = q;
+        if (gl_LocalInvocationID.x == 0u) { if (is_v) vs.v[row * 4u + g] = sb; else ks.v[row * 4u + g] = sb; }
+    }
+    if (pc.has_host != 0u) {
+        if (is_v) hvq.v[row_id * 256u + d] = q; else hkq.v[row_id * 256u + d] = q;
+        if (gl_LocalInvocationID.x == 0u) { if (is_v) hvs.v[row_id * 4u + g] = sb; else hks.v[row_id * 4u + g] = sb; }
+    }
+    if (pc.has_stage != 0u) {
+        if (is_v) svq.v[row_id * 256u + d] = q; else skq.v[row_id * 256u + d] = q;
+        if (gl_LocalInvocationID.x == 0u) { if (is_v) svs.v[row_id * 4u + g] = sb; else sks.v[row_id * 4u + g] = sb; }
+    }
+}
