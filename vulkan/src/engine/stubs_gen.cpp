@@ -268,7 +268,6 @@ namespace strata::kernels { void qsa_gate_apply(const float * p0, const float * 
 namespace strata::kernels { void qsa_gate_apply_f32(const float * p0, const float * p1, const QsaShapes & p2, float * p3, void * p4) { strata::vk_engine::missing("strata::kernels::qsa_gate_apply_f32"); } }
 namespace strata::kernels { void qsa_index(const float * p0, int64_t p1, const float * p2, const float * p3, const QsaShapes & p4, int64_t p5, float * p6, void * p7) { strata::vk_engine::missing("strata::kernels::qsa_index"); } }
 namespace strata::kernels { void qsa_index_step(const float * p0, const float * p1, const float * p2, const QsaShapes & p3, const int32_t * p4, int64_t p5, float * p6, void * p7) { strata::vk_engine::missing("strata::kernels::qsa_index_step"); } }
-namespace strata::kernels { void quantize_q8_0(const float * p0, uint8_t * p1, int64_t p2, void * p3) { strata::vk_engine::missing("strata::kernels::quantize_q8_0"); } }
 namespace strata::kernels { void quantize_q8_0_scaled(const float * p0, uint8_t * p1, float * p2, int64_t p3, void * p4) { strata::vk_engine::missing("strata::kernels::quantize_q8_0_scaled"); } }
 namespace strata::kernels { void quantize_q8_1_rows(const float * p0, int64_t p1, int64_t p2, void * p3, void * p4) { strata::vk_engine::missing("strata::kernels::quantize_q8_1_rows"); } }
 namespace strata::kernels { void quantize_q8_K(const float * p0, uint8_t * p1, int64_t p2, void * p3) { strata::vk_engine::missing("strata::kernels::quantize_q8_K"); } }
@@ -283,7 +282,6 @@ namespace strata::kernels { bool router_top10_variant(const float * p0, int p1, 
 namespace strata::kernels { void row_top_prob(const float * p0, int p1, int p2, const int32_t * p3, float * p4, void * p5) { strata::vk_engine::missing("strata::kernels::row_top_prob"); } }
 namespace strata::kernels { void row_top_prob_split(const float * p0, int p1, int p2, const int32_t * p3, float * p4, void * p5, void * p6) { strata::vk_engine::missing("strata::kernels::row_top_prob_split"); } }
 namespace strata::kernels { void s2_gemv_fast(const uint16_t * p0, const uint8_t * p1, const float * p2, float * p3, int64_t p4, int64_t p5, int p6, bool p7) { strata::vk_engine::missing("strata::kernels::s2_gemv_fast"); } }
-namespace strata::kernels { void s2_gemv_q8(const uint8_t * p0, const uint8_t * p1, const float * p2, float * p3, int64_t p4, int64_t p5, int p6, void * p7) { strata::vk_engine::missing("strata::kernels::s2_gemv_q8"); } }
 namespace strata::kernels { void s2_gemv_quads(const uint16_t * p0, const uint8_t * p1, const float * p2, float * p3, int64_t p4, int64_t p5, int p6) { strata::vk_engine::missing("strata::kernels::s2_gemv_quads"); } }
 namespace strata::kernels { void s_gemv(const uint16_t * p0, const uint8_t * p1, const float * p2, const float * p3, float * p4, int64_t p5, int64_t p6, const SForm & p7) { strata::vk_engine::missing("strata::kernels::s_gemv"); } }
 namespace strata::kernels { void s_gemv_q8_0_split(const uint8_t * p0, const uint8_t * p1, const float * p2, const float * p3, float * p4, int64_t p5, int64_t p6, const SForm & p7, void * p8) { strata::vk_engine::missing("strata::kernels::s_gemv_q8_0_split"); } }

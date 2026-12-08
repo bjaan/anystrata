@@ -388,6 +388,9 @@ strata_vk_kernel(qsa_decode_attn SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/ke
 strata_vk_kernel(qsa_block_scores SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP qsa_block_scores.comp LAUNCHER src/pack/kernels/qsa_block_scores_vk.cpp)
 strata_vk_kernel(qsa_block_topk SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP qsa_block_topk.comp LAUNCHER src/pack/kernels/qsa_block_topk_vk.cpp)
 strata_vk_kernel(ple_ops SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP ple_ops.comp LAUNCHER src/pack/kernels/ple_ops_vk.cpp)
+strata_vk_kernel(s2_gemv_q8 SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP s2_gemv_q8.comp LAUNCHER src/pack/kernels/s2_gemv_q8_vk.cpp)
+# Phase 7.1: s2_gemv_q8 and quantize_q8_0 in one shader (pc.mode). ple_block calls them in sequence when the PLE
+# key is quantized — Qwen4's case, since its GGUF ships IQ quants.
 # Phase 7.1: the seven small kernels ple_block launches, in ONE shader selected by pc.mode — they share block_sum
 # and must not drift apart in how they reduce. Qwen4 carries ple.layers = 5, so these run on five of its layers.
 # Phase 7.1: qsa_block_topk — the indexer's radix-select top-k. prefill.cpp:3161 calls it UNCONDITIONALLY, so it
@@ -1246,6 +1249,7 @@ set(VK_PACK_PORTED_KERNELS
   strata_vk_kernel_qsa_block_scores
   strata_vk_kernel_qsa_block_topk
   strata_vk_kernel_ple_ops
+  strata_vk_kernel_s2_gemv_q8
   strata_vk_kernel_gr_write_norm_rs
   strata_vk_kernel_gdn_rec)
 target_link_libraries(anystrata-pack-vk PRIVATE
@@ -1654,6 +1658,13 @@ add_executable(pack_ple_ops_vk_parity src/tests/pack_ple_ops_vk_parity.cpp)
 target_include_directories(pack_ple_ops_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(pack_ple_ops_vk_parity PRIVATE strata_vk_kernel_ple_ops strata_vk_runtime strata_vk_compat)
 add_test(NAME pack_ple_ops_vk_parity COMMAND pack_ple_ops_vk_parity)
+
+# Phase 7.1: s2_gemv_q8 and quantize_q8_0. quantize is BYTE-exact; the GEMV pins the signed two-bit weights and
+# the (a0+a1)+(a2+a3) fold order.
+add_executable(pack_s2_gemv_q8_vk_parity src/tests/pack_s2_gemv_q8_vk_parity.cpp)
+target_include_directories(pack_s2_gemv_q8_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(pack_s2_gemv_q8_vk_parity PRIVATE strata_vk_kernel_s2_gemv_q8 strata_vk_runtime strata_vk_compat)
+add_test(NAME pack_s2_gemv_q8_vk_parity COMMAND pack_s2_gemv_q8_vk_parity)
 
 # Phase 7.1: gr_write_norm_rs — R starts NON-ZERO because the update is an FMA onto the EXISTING value; a
 # zeroed buffer would hide whether the port accumulates or assigns.  Both runtime strides (inj_ld, ldx) are

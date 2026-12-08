@@ -1,0 +1,200 @@
+// vulkan/src/pack/kernels/s2_gemv_q8.comp — strata::kernels::s2_gemv_q8: the PLE key projection's Q8_0 GEMV.
+//
+// Line-by-line translation of src/kernels/cuda/s2_gemv_q8.cu:17 s2_gemv_q8_kernel with its launcher at :77.
+// ple_block calls it when the PLE key is quantized rather than bf16 or native — which is Qwen4's case, since its
+// GGUF ships IQ quants (generate.cpp:3899 sets key_codes and key_scales for a quantized weight).
+//
+//   constexpr int QK_S2 = 64;  QK8_0 = 32;
+//       -> the ACTIVATION is Q8_0 (32 elements per block, 34 bytes: fp16 d then int8 qs[32]); the WEIGHT codes are
+//          S2 — two bits per element, four to a byte.
+//   const long long n_quads = n_in / 4;  c = codes + o * n_quads;  s = scales + o * (n_in / QK_S2);
+//       -> one code byte per QUAD of weight elements; the scale index is q >> 4, i.e. (q*4) >> 6 as a shift.
+//   const float d = s[q >> 4];
+//       -> the WEIGHT's S2 group scale, constant across the quad's four elements.
+//   const long long ablk = (q * 4) / QK8_0;  blk = act + ablk * 34;
+//       -> the ACTIVATION's block: 34 bytes, a fp16 scale then 32 int8 values. A quad of four elements lies inside
+//          ONE 32-element block, so its scale is loaded once — that is the comment's point and the reason the loop
+//          indexes by quad rather than by element.
+//   w0..w3 = ((byte >> 2k) & 3) - 1, times d
+//       -> TWO-BIT SIGNED weights: the two-bit field minus 1, giving -1..2. A port reading them as unsigned would
+//          shift every product by one scale.
+//   a0 += w0 * (xq[off] * dx);  ... four accumulators
+//       -> FOUR SEPARATE ACCUMULATORS, folded as (a0+a1)+(a2+a3) at the end. A single accumulator would fold in a
+//          different order and differ in the last bits.
+//   partial[tid] = (a0+a1)+(a2+a3); then a tree reduction over threads_per_row
+//       -> a shared-memory halving tree, not a warp shuffle: threads_per_row is a RUNTIME parameter (8 from
+//          ple_block), so the reduction's width varies per call.
+#version 450
+
+layout(local_size_x = 64) in;   // the launcher passes threads_per_row; see below
+
+layout(std430, binding = 0) readonly buffer ACT { uint v[]; } ba;    // Q8_0 blocks: fp16 d then int8 qs[32]
+layout(std430, binding = 1) readonly buffer CODES { uint v[]; } bc;  // S2 codes, one byte per quad
+layout(std430, binding = 2) readonly buffer SCALES { float v[]; } bs;
+// Y carries BOTH outputs: the GEMV's floats (mode 0) and quantize_q8_0's BYTES (mode 1). Declaring it as uints lets
+// one accessor serve both; the GEMV writes through a float view of the same buffer.
+layout(std430, binding = 3) buffer Y { uint v[]; } by;      // quantize_q8_0's BYTES
+// quantize_q8_0 reads the SAME input as floats. One declaration cannot serve both a byte and a float view, so the
+// launcher binds the buffer to both and each mode uses the one it needs.
+layout(std430, binding = 4) readonly buffer ACTF { float v[]; } baf;
+// The GEMV's floats. A separate binding rather than a view of Y: Y is declared as uints so the byte writes work,
+// and binding a float view to the same buffer left the GEMV writing through an unbound descriptor set.
+layout(std430, binding = 5) buffer YF { float v[]; } byf;
+
+// The partials. File scope: GLSL forbids `shared` in a nested scope, and the tree's width is a runtime parameter.
+shared float partial[256];
+
+layout(push_constant) uniform PC {
+    uint n_in;
+    uint n_out;
+    uint threads_per_row;
+    uint mode;        // 0 = the GEMV, 1 = quantize_q8_0 (which produces the GEMV's activation input)
+} pc;
+
+// f16 -> f32 for the activation block's scale.
+float f16_decode(uint hbits) {
+    const uint sign = (hbits & 0x8000u) << 16u;
+    const uint exp = (hbits >> 10u) & 0x1Fu;
+    const uint man = hbits & 0x3FFu;
+    if (exp == 0u) {
+        if (man == 0u) return uintBitsToFloat(sign);
+        uint m = man << 22u;
+        int shift = 0;
+        for (uint q = 0u; q < 10u; ++q) {
+            if ((m & 0x40000000u) != 0u) break;
+            m <<= 1u;
+            ++shift;
+        }
+        const int e = (1 - 15) - shift;
+        m &= 0x7FFFFFu;
+        return uintBitsToFloat(sign | (uint(e + 127) << 23u) | m);
+    }
+    if (exp == 0x1Fu) return uintBitsToFloat(sign | 0x7F800000u | (man << 13u));
+    return uintBitsToFloat(sign | ((exp - 15u + 127u) << 23u) | (man << 13u));
+}
+
+// A byte from the Q8_0 activation buffer. It is bound as uints, so a byte is a lane of a word.
+uint act_byte(uint i) { return (ba.v[i >> 2u] >> (8u * (i & 3u))) & 0xFFu; }
+
+// A signed int8 from the activation block's quantised values.
+int act_i8(uint i) { const uint b = act_byte(i); return b >= 128u ? int(b) - 256 : int(b); }
+
+// Write one byte into Y: the block is fp16 d then 32 int8 values, so bytes straddle words. GLSL cannot pass a
+// buffer BLOCK as a function parameter, so this writes the global directly.
+void put_byte(uint idx, uint value) {
+    const uint w = idx >> 2u, sh = 8u * (idx & 3u);
+    by.v[w] = (by.v[w] & ~(0xFFu << sh)) | ((value & 0xFFu) << sh);
+}
+
+// f32 -> f16 bits, RNE. Needed by quantize_q8_0's scale.
+uint f32_to_f16(float f) {
+    const uint b = floatBitsToUint(f);
+    const uint sign = (b >> 16u) & 0x8000u;
+    int exp = int((b >> 23u) & 0xFFu) - 127 + 15;
+    uint man = b & 0x7FFFFFu;
+    if (((b >> 23u) & 0xFFu) == 0xFFu && man != 0u) return sign | 0x7E00u;
+    if (exp >= 31) return sign | 0x7C00u;
+    if (exp <= 0) {
+        man |= 0x800000u;
+        const uint sh = uint(1 - exp) + 13u;
+        uint h = (sh >= 32u) ? 0u : (man >> sh);
+        const uint rem = (sh >= 32u) ? 0u : (man & ((1u << sh) - 1u));
+        if (sh < 32u && (rem > (1u << (sh - 1u)) || (rem == (1u << (sh - 1u)) && (h & 1u) != 0u))) h++;
+        return sign | h;
+    }
+    uint hman = man >> 13u;
+    const uint rem = man & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hman & 1u) != 0u)) {
+        hman++;
+        if (hman == 0x400u) { hman = 0u; exp++; if (exp >= 31) return sign | 0x7C00u; }
+    }
+    return sign | (uint(exp) << 10u) | hman;
+}
+
+void quantize_q8_0_mode() {
+    const uint b = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    if (b >= pc.n_out) return;   // n_out carries the BLOCK count for this mode
+
+    float amax = 0.0;
+    for (uint i = 0u; i < 32u; ++i) {
+        const float v = baf.v[b * 32u + i];
+        amax = max(amax, abs(v));
+    }
+
+    if (amax == 0.0) {
+        // ggml leaves the block zeroed; writing it explicitly keeps the layout deterministic.
+        put_byte(b * 34u, 0u);
+        put_byte(b * 34u + 1u, 0u);
+        for (uint i = 0u; i < 32u; ++i) put_byte(b * 34u + 2u + i, 0u);
+        return;
+    }
+
+    const float d32 = amax / 127.0;
+    const uint d16 = f32_to_f16(d32);
+    put_byte(b * 34u, d16 & 0xFFu);
+    put_byte(b * 34u + 1u, (d16 >> 8u) & 0xFFu);
+
+    for (uint i = 0u; i < 32u; ++i) {
+        // THE DIVISION IS IN DOUBLE and rounds with rint — "matching the reference exactly (subtlety 2)".
+        // CUDA uses rint on a double. GLSL ES lacks that overload, so round explicitly: nearest, ties away from
+        // zero — which is what rint does for the values here.
+        const double rq = double(baf.v[b * 32u + i]) / double(d32);
+        double q = (rq >= 0.0) ? floor(rq + 0.5) : ceil(rq - 0.5);
+        if (q > 127.0) q = 127.0;
+        if (q < -128.0) q = -128.0;
+        const int qi = int(q);
+        put_byte(b * 34u + 2u + i, uint(qi & 0xFF));
+    }
+}
+
+void main() {
+    if (pc.mode == 1u) {
+        quantize_q8_0_mode();
+        return;
+    }
+    const uint o = gl_WorkGroupID.x;
+    if (o >= pc.n_out) return;
+    const uint tid = gl_LocalInvocationID.x;
+
+    const uint n_quads = pc.n_in / 4u;
+    const uint code_base = o * n_quads;              // one code byte per quad
+    const uint scale_base = o * (pc.n_in / 64u);     // QK_S2
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    for (uint q = tid; q < n_quads; q += pc.threads_per_row) {
+        // The code byte: one of four is read from the buffer bound as uints.
+        const uint cidx = code_base + q;
+        const uint byte = (bc.v[cidx >> 2u] >> (8u * (cidx & 3u))) & 0xFFu;
+        // The WEIGHT's S2 group scale: (q*4) >> 6, which is q >> 4.
+        const float d = bs.v[scale_base + (q >> 4u)];
+
+        // The ACTIVATION quad: four int8 inside one 32-element block, so one block scale.
+        const uint ablk = (q * 4u) / 32u;                       // QK8_0
+        const uint blk_base = ablk * 34u;                       // 34 bytes: fp16 d then int8 qs[32]
+        const uint dbits = act_byte(blk_base) | (act_byte(blk_base + 1u) << 8u);
+        const float dx = f16_decode(dbits);
+        const uint off = (q * 4u) % 32u;
+        const uint qbase = blk_base + 2u + off;                 // the int8 values start after the scale
+
+        // TWO-BIT SIGNED weights: the field minus 1, giving -1..2. Unsigned would shift every product by one scale.
+        const float w0 = (float(int(byte & 3u) - 1)) * d;
+        const float w1 = (float(int((byte >> 2u) & 3u) - 1)) * d;
+        const float w2 = (float(int((byte >> 4u) & 3u) - 1)) * d;
+        const float w3 = (float(int((byte >> 6u) & 3u) - 1)) * d;
+
+        // FOUR SEPARATE ACCUMULATORS, folded as (a0+a1)+(a2+a3) at the end.
+        a0 += w0 * (float(act_i8(qbase)) * dx);
+        a1 += w1 * (float(act_i8(qbase + 1u)) * dx);
+        a2 += w2 * (float(act_i8(qbase + 2u)) * dx);
+        a3 += w3 * (float(act_i8(qbase + 3u)) * dx);
+    }
+
+    partial[tid] = (a0 + a1) + (a2 + a3);
+    barrier();
+    // A shared-memory halving tree over threads_per_row — a RUNTIME width, not a fixed warp shuffle.
+    for (uint step = pc.threads_per_row / 2u; step > 0u; step >>= 1u) {
+        if (tid < step) partial[tid] += partial[tid + step];
+        barrier();
+    }
+    if (tid == 0u) byf.v[o] = partial[0];
+}
