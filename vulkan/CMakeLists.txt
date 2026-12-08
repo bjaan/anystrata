@@ -382,6 +382,9 @@ strata_vk_kernel(kv_append SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels 
 strata_vk_kernel(gr_mix_r SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_mix_r.comp LAUNCHER src/pack/kernels/gr_mix_r_vk.cpp)
 strata_vk_kernel(iq_dequant SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP iq_dequant.comp LAUNCHER src/pack/kernels/iq_dequant_vk.cpp)
 strata_vk_kernel(k_moe_combine SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP k_moe_combine.comp LAUNCHER src/pack/kernels/k_moe_combine_vk.cpp)
+strata_vk_kernel(qsa_indexer_append SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP qsa_indexer_append.comp LAUNCHER src/pack/kernels/qsa_indexer_append_vk.cpp)
+# Phase 7.1: native_qsa_indexer_append (native_qsa_indexer.cu:335) — ONE block of 256 threads.  Its D=128,
+# R=4, ROT=64 are GEOMETRY-INDEPENDENT and Qwen4's indexer matches them exactly, so no static_assert.
 # Phase 7.1: strata::kernels::moe_combine (shared_expert.cu:145) — NOT the prefill one.  prefill.cpp:4478
 # calls this on the pack path; verified trapped in the engine binary.  Accumulates in DOUBLE (the reference
 # is float64) and adds the shared output PLAIN, unweighted.
@@ -1213,6 +1216,7 @@ set(VK_PACK_PORTED_KERNELS
   strata_vk_kernel_gr_mix_r
   strata_vk_kernel_iq_dequant
   strata_vk_kernel_k_moe_combine
+  strata_vk_kernel_qsa_indexer_append
   strata_vk_kernel_gr_write_norm_rs
   strata_vk_kernel_gdn_rec)
 target_link_libraries(anystrata-pack-vk PRIVATE
@@ -1577,6 +1581,13 @@ add_executable(pack_k_moe_combine_vk_parity src/tests/pack_k_moe_combine_vk_pari
 target_include_directories(pack_k_moe_combine_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(pack_k_moe_combine_vk_parity PRIVATE strata_vk_kernel_k_moe_combine strata_vk_runtime strata_vk_compat strata_vk_stubs)
 add_test(NAME pack_k_moe_combine_vk_parity COMMAND pack_k_moe_combine_vk_parity)
+
+# Phase 7.1: native_qsa_indexer_append (the per-token form).  The multi-step cases matter most: the spare
+# carries forward across blocks, so a port that dropped it is only wrong from the second block on.
+add_executable(pack_qsa_indexer_append_vk_parity src/tests/pack_qsa_indexer_append_vk_parity.cpp)
+target_include_directories(pack_qsa_indexer_append_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(pack_qsa_indexer_append_vk_parity PRIVATE strata_vk_kernel_qsa_indexer_append strata_vk_runtime strata_vk_compat strata_vk_stubs)
+add_test(NAME pack_qsa_indexer_append_vk_parity COMMAND pack_qsa_indexer_append_vk_parity)
 
 # Phase 7.1: gr_write_norm_rs — R starts NON-ZERO because the update is an FMA onto the EXISTING value; a
 # zeroed buffer would hide whether the port accumulates or assigns.  Both runtime strides (inj_ld, ldx) are

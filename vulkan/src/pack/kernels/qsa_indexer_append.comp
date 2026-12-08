@@ -1,0 +1,216 @@
+// vulkan/src/pack/kernels/qsa_indexer_append.comp — strata::kernels::native_qsa_indexer_append: append raw
+// indexer keys and run the pooling when a cell COMPLETES a block.
+//
+// Line-by-line translation of src/kernels/cuda/native_qsa_indexer.cu:49 append_body with its launchers at
+// :269 (append_steps) — ONE BLOCK of 256 threads (<<<1,THREADS>>>), so the grid is trivial.
+//
+//   constexpr int D = 128, R = 4, ROT = 64, THREADS = 256;
+//       -> Qwen4-35B-A3B's indexer dims MATCH these exactly (measured from its GGUF header:
+//          attention.indexer.key_length = 128 = D, rope.dimension_count = 64 = ROT), so unlike most kernels
+//          in this port these constants are GEOMETRY-INDEPENDENT.  The launcher validates them and throws on
+//          a mismatch (native_qsa_indexer.cu:274), reproduced here.
+//
+//   for each step: pos = pos_dev[step_idx*pos_stride]; if (0 <= pos < max_cells) { ... }
+//       -> the position comes from a DEVICE array with a stride, not from blockIdx.  A negative or out-of-range
+//          pos skips the step entirely.
+//   slot = pos % R;  incoming = __half2float(__float2half_rn(raw_step[d]))
+//       -> THE ROUND TRIP THROUGH F16 IS PART OF THE CONTRACT: "SET_ROWS stores F16; GET_ROWS expands those
+//          exact values to F32."  A port that kept the raw float would pool different values.
+//   if (slot < R-1) tail[slot*D + d] = incoming;
+//       -> the rolling window's spare slots.
+//   if (pos == 0 || slot == R-1) { ...pool... }
+//       -> pooling runs only when a block COMPLETES, or at position 0.
+//   sum = pos==0 ? incoming : tail[d];  for j in 1..R-1: sum += (pos==0 || j==R-1) ? incoming : tail[j*D+d]
+//   mean = __fmaf_rn(0.25f, sum, 0.0f)      // the /R folded into a multiply by 0.25, with a zero bias
+//       -> THE MEAN IS AN FMA WITH A ZERO BIAS, not a division.  R=4 so 0.25 is exact, but the form matters:
+//          __fmaf_rn keeps it fused where a divide-and-multiply would round twice.
+//   square_sum = warp_sum(mean*mean); partials[d/32] from lane 0; then warp_sum over partials
+//       -> A TWO-LEVEL reduction: within-warp, then across the eight warp partials.  THREADS=256 is 8 warps.
+//   scale = rsqrtf(square_sum/D + epsilon); values[d] = scale*mean*gamma[d]
+//       -> RMS norm over the pooled mean.
+//   rope: pair = d % (ROT/2); theta_extrap = mrope_pos(...) * powf(theta_scale, pair)
+//         y = d < ROT/2 ? a*c - z*s : a*s + z*c     where a=values[pair], z=values[pair+ROT/2]
+//       -> NeoX-style rotation over the first ROT dimensions only; the rest pass through unrotated.
+//          The TAB variant reads a precomputed table instead (rope.comp already ports both paths).
+//   pooled[b*D + d] = y;  if (pos==0) dead[d] = y; else pooled[(b+1)*D + d] = dead[d];
+//       -> THE SPARE CARRIES FORWARD: position 0's output is stashed in `dead` and copied into the NEXT block,
+//          so block b+1 starts from where block 0 left off.  A port that dropped this would misalign every
+//          pooled block after the first.
+//   if (d == 0 && pos != 0) *block_pos = rope_pos;
+//       -> only thread 0 writes it.
+#version 450
+
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+layout(local_size_x = 256) in;   // THREADS (native_qsa_indexer.cu:36); ONE block
+
+layout(std430, binding = 0) readonly buffer RAW { float v[]; } braw;      // [n_steps][D]
+layout(std430, binding = 1) readonly buffer POS { int v[]; } bpos;        // [n_steps] strided
+layout(std430, binding = 2) readonly buffer GAMMA { float v[]; } bgam;    // [D]
+layout(std430, binding = 3) buffer TAIL { float v[]; } bt;                // [(R-1)*D] the rolling window
+layout(std430, binding = 4) buffer DEAD { float v[]; } bdead;             // [D] the carried-forward spare
+layout(std430, binding = 5) buffer POOLED { float v[]; } bp;              // [(max_cells/R+1)*D]
+layout(std430, binding = 6) buffer BLOCKPOS { int v[]; } bbp;             // [1]
+
+// The window and the norm's staging.  File scope: GLSL forbids `shared` in a nested scope.
+shared float values_t[128];   // D
+shared float partials[8];     // THREADS/32 warp partials
+
+layout(push_constant) uniform PC {
+    uint pos_stride;   // the stride into the position array
+    uint n_steps;
+    int  pos_base;
+    uint max_cells;
+    float epsilon;
+    float theta_scale;
+    float freq_scale;
+    float corr_low;
+    float corr_high;
+    float ext_factor;
+    float mscale;
+} pc;
+
+// f32 -> f16 bits, RNE; and back.  The indexer's round trip through F16 is part of its contract, so both
+// directions must match rope.comp's definitions exactly.
+uint f16_bits(float f) {
+    const uint b = floatBitsToUint(f);
+    const uint sign = (b >> 16u) & 0x8000u;
+    int exp = int((b >> 23u) & 0xFFu) - 127 + 15;
+    uint man = b & 0x7FFFFFu;
+    if (((b >> 23u) & 0xFFu) == 0xFFu && man != 0u) return sign | 0x7E00u;
+    if (exp >= 31) return sign | 0x7C00u;
+    if (exp <= 0) {
+        man |= 0x800000u;
+        const uint sh = uint(1 - exp) + 13u;
+        uint h = (sh >= 32u) ? 0u : (man >> sh);
+        const uint rem = (sh >= 32u) ? 0u : (man & ((1u << sh) - 1u));
+        if (sh < 32u && (rem > (1u << (sh - 1u)) || (rem == (1u << (sh - 1u)) && (h & 1u) != 0u))) h++;
+        return sign | h;
+    }
+    uint hman = man >> 13u;
+    const uint rem = man & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hman & 1u) != 0u)) {
+        hman++;
+        if (hman == 0x400u) { hman = 0u; exp++; if (exp >= 31) return sign | 0x7C00u; }
+    }
+    return sign | (uint(exp) << 10u) | hman;
+}
+
+float f16_to_f32(uint h) {
+    const uint sign = (h & 0x8000u) << 16u;
+    const uint exp = (h >> 10u) & 0x1Fu;
+    const uint man = h & 0x3FFu;
+    if (exp == 0u) {
+        if (man == 0u) return uintBitsToFloat(sign);
+        uint m = man << 22u;
+        int shift = 0;
+        for (uint k = 0u; k < 10u; ++k) {
+            if ((m & 0x40000000u) != 0u) break;
+            m <<= 1u;
+            ++shift;
+        }
+        const int e = (1 - 15) - shift;
+        m &= 0x7FFFFFu;
+        return uintBitsToFloat(sign | (uint(e + 127) << 23u) | m);
+    }
+    if (exp == 0x1Fu) return uintBitsToFloat(sign | 0x7F800000u | (man << 13u));
+    return uintBitsToFloat(sign | ((exp - 15u + 127u) << 23u) | (man << 13u));
+}
+
+// rope_yarn_ramp (rope_scaling.hpp), as rope.comp defines it: the two must agree bit for bit.
+float rope_yarn_ramp(float low, float high, uint pair) {
+    const float y = (float(pair) - low) / (high - low > 0.001 ? high - low : 0.001);
+    const float clamped = y < 0.0 ? 0.0 : (y > 1.0 ? 1.0 : y);
+    return 1.0 - clamped;
+}
+
+// rope_scaling.hpp:148 — the analytic angle, pinned ggml arithmetic.  The yarn ramp is mixed in only when
+// ext_factor != 0, and mscale's log term ONLY on that correcting branch.
+void rope_scaled_angle(float theta_extrap, float freq_scale, float corr_low, float corr_high, float ext_factor,
+                       float mscale_in, int pair, out float cos_out, out float sin_out) {
+    float theta = freq_scale * theta_extrap;
+    float mscale = mscale_in;
+    if (ext_factor != 0.0) {
+        const float ramp_mix = rope_yarn_ramp(corr_low, corr_high, uint(pair)) * ext_factor;
+        theta = theta * (1.0 - ramp_mix) + theta_extrap * ramp_mix;
+        mscale *= 1.0 + 0.1 * log(1.0 / freq_scale);
+    }
+    cos_out = cos(theta) * mscale;
+    sin_out = sin(theta) * mscale;
+}
+
+// warp_sum (native_qsa_indexer.cu:39): the xor tree 16,8,4,2,1.
+float warp_sum(float x) {
+    for (int offset = 16; offset > 0; offset >>= 1) x += subgroupShuffleXor(x, offset);
+    return x;
+}
+
+void main() {
+    const uint d = gl_LocalInvocationID.x;   // 0..255; only d < D=128 does work
+
+    for (uint step_idx = 0u; step_idx < pc.n_steps; ++step_idx) {
+        const int pos = bpos.v[step_idx * pc.pos_stride];
+        if (pos >= 0 && uint(pos) < pc.max_cells) {
+            const uint raw_base = step_idx * 128u;   // D
+            const uint slot = uint(pos) % 4u;        // R
+            float incoming = 0.0;
+            if (d < 128u) {
+                // THE ROUND TRIP THROUGH F16: "SET_ROWS stores F16; GET_ROWS expands those exact values to F32."
+                incoming = f16_to_f32(f16_bits(braw.v[raw_base + d]));
+                if (slot < 3u) bt.v[slot * 128u + d] = incoming;
+            }
+            if (pos == 0 || slot == 3u) {
+                float mean = 0.0;
+                if (d < 128u) {
+                    // The spare's four gather indices all name cell zero; completed blocks use chronological
+                    // slices, and each ADD materialises an F32 sum (__fadd_rn in CUDA).
+                    float sum = (pos == 0) ? incoming : bt.v[d];
+                    for (int j = 1; j < 4; ++j)
+                        sum += (pos == 0 || j == 3) ? incoming : bt.v[uint(j) * 128u + d];
+                    // THE MEAN IS AN FMA WITH A ZERO BIAS, not a division: R=4 so 0.25 is exact, but the fused
+                    // form rounds once where divide-and-multiply would round twice.
+                    mean = fma(0.25, sum, 0.0);
+                }
+                float square_sum = 0.0;
+                if (d < 128u) square_sum += mean * mean;
+                // TWO-LEVEL reduction: within-warp, then across the eight warp partials.
+                square_sum = warp_sum(square_sum);
+                const uint lane = d % 32u;
+                if (lane == 0u) partials[d / 32u] = square_sum;
+                barrier();
+                square_sum = (lane < 8u) ? partials[lane] : 0.0;
+                square_sum = warp_sum(square_sum);
+                const float scale = inversesqrt(square_sum / 128.0 + pc.epsilon);
+                if (d < 128u) values_t[d] = scale * mean * bgam.v[d];
+                barrier();
+                if (d < 128u) {
+                    const uint b = uint(pos) / 4u;   // R
+                    const int rope_pos = (pos == 0) ? 0 : pc.pos_base + 4 * int(b);
+                    float y = values_t[d];
+                    if (d < 64u) {   // ROT
+                        const uint pair = d % 32u;   // ROT/2
+                        // The analytic path.  The TAB variant reads a precomputed table instead; rope.comp ports
+                        // both, and this kernel takes the analytic one (the table is opt-in via STRATA_ROPE_TABLE).
+                        const float theta_extrap =
+                            (pos == 0 ? 0 : float(rope_pos)) * pow(pc.theta_scale, float(pair));
+                        float c, s;
+                        rope_scaled_angle(theta_extrap, pc.freq_scale, pc.corr_low, pc.corr_high, pc.ext_factor,
+                                          pc.mscale, int(pair), c, s);
+                        const float a = values_t[pair];
+                        const uint z_i = pair + 32u;   // ROT/2
+                        const float z = values_t[z_i];
+                        y = (d < 32u) ? (a * c - z * s) : (a * s + z * c);
+                    }
+                    bp.v[b * 128u + d] = y;
+                    // THE SPARE CARRIES FORWARD: position 0's output is stashed in `dead` and copied into the
+                    // NEXT block, so block b+1 starts where block 0 left off.
+                    if (pos == 0) bdead.v[d] = y;
+                    else bp.v[(b + 1u) * 128u + d] = bdead.v[d];
+                    if (d == 0u && pos != 0) bbp.v[0] = rope_pos;
+                }
+            }
+        }
+        if (pc.n_steps > 1u) barrier();
+    }
+}

@@ -29,17 +29,18 @@ LEDGER = os.path.join(ROOT, "vulkan", "PORT-STATUS.md")
 # ---- PORTED: entry points with a real Vulkan launcher — the PORT-STATUS
 # 'ported+parity-green' rows (s2_gemv, dequant_s2). These must NOT be trapped.
 PORTED = {"s2_gemv", "dequant_s2", "native_quantize_q8_1", "native_mmvq", "native_mmvq_slots",
-          "iq_dequant_f16", "iq_dequant_gu_f16", "moe_combine"}   # Phase 7.1: the first strata::kernels traps ported — Qwen4's pack path calls both
-                              # (prefill.cpp:4357).  Only ggml type 12 (Q4_K) is decoded so far; the launcher
-                              # refuses any other type BY NAME rather than decoding it wrong.
-
-# ---- HOST_DEFINED: defined without a trap in vulkan/src/engine/missing.cpp
-# (metal/src/engine/missing.cpp's pattern): the engine's host loop calls cvec()
-# unconditionally on every layer; the honest answer is the empty, unloaded vector.
-# The native_mmvq capability/byte-count queries (Task 1.4): pure type tables and byte arithmetic in
-# the CUDA build too — the engine's load path asks them before any kernel is launched, and trapping
-# them would route the whole load through a different format than the CUDA engine picks.
+          # Phase 7.1: the strata::kernels traps ported for Qwen4's pack path.
+          "iq_dequant_f16",       # all four types its UD-Q4_K_M uses (Q4_K, Q5_K, IQ4_XS, Q6_K)
+          "iq_dequant_gu_f16",     # the gate/up half; same decode, interleaved destination
+          "moe_combine",           # NOT strata::prefill::moe_combine — prefill.cpp:4478 calls this one
+          "native_qsa_indexer_append", "native_qsa_indexer_append_steps"}
+# native_qsa_indexer_append_batch is deliberately NOT here: it is defined in the Vulkan library only
+# to REFUSE by name (its four-kernel form is unported), and a generated trap for it would collide.
 HOST_DEFINED = {"cvec", "native_mmvq_supported", "native_mmvq_ids_supported", "native_mmvq_il_supported",
+                # Phase 7.1: defined in the Vulkan library ONLY to refuse by name — its four-kernel
+                # form (append_first/append_blocks/append_tail) is unported, and a generated trap would
+                # collide with the definition.
+                "native_qsa_indexer_append_batch",
                 "native_q8_1_bytes", "native_q8_1_il_bytes",
                 # Phase 7.1: the native-expert tier's capability/byte queries — pure host arithmetic
                 # transcribed verbatim into missing.cpp (same rule as native_mmvq_supported: trapping a
