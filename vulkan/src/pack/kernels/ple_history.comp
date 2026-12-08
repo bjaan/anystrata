@@ -1,0 +1,44 @@
+// vulkan/src/pack/kernels/ple_history.comp — strata::kernels::ple_history_advance: shift each channel's
+// history column up by one row and write the new normalized value into the last slot.
+//
+// Line-by-line translation of src/kernels/cuda/ple.cu:46 history_advance_kernel with its launcher at :204.
+// This is the simplest kernel in the port so far — a column shift, no arithmetic at all — but it is on Qwen4's
+// path (PLE = per-layer embeddings, and Qwen4-35B-A3B's GGUF carries ple.layers).
+//
+//   const int channel = blockIdx.x * blockDim.x + threadIdx.x;  if (channel >= NG_HC_DIM) return;
+//       -> one thread per CHANNEL, exact grid ((NG_HC_DIM+255)/256), no cap, no stride loop.
+//          NG_HC_DIM = NG_HC * NG_N_EMBD (ngram.hpp:39) — hyper_connection.count times n_embd.  That is
+//          GEOMETRY-DEPENDENT: Flash-Next's is 4*2560 = 10240, Qwen4-35B-A3B's is 4*2048 = 8192.
+//   float* column = history + channel * NG_HIST;
+//       -> THE HISTORY IS COLUMN-MAJOR: channel is the outer index and the NG_HIST rows are contiguous within
+//          a channel.  A port that indexed it row-major would shift the wrong elements — plausible values,
+//          wrong history.
+//   for (row = 0; row + 1 < NG_HIST; ++row) column[row] = column[row + 1];
+//       -> the shift, oldest out.  NG_HIST = (PLE_CONV_KERNEL-1)*NGRAM_SIZE = 3*3 = 9.
+//   column[NG_HIST - 1] = normalized[channel];
+//       -> the new value lands in the LAST slot, so the column is newest-at-the-end.
+//
+// The launcher also validates that history and normalized do not overlap (ple.cu:207) — an in-place shift with
+// overlapping buffers would read values it has already overwritten.  Reproduced here.
+#version 450
+
+layout(local_size_x = 256) in;   // ple.cu:36 THREADS
+
+layout(std430, binding = 0) buffer HIST { float v[]; } bh;         // [NG_HC_DIM][NG_HIST], column-major
+layout(std430, binding = 1) readonly buffer NORM { float v[]; } bn; // [NG_HC_DIM] the new row
+
+layout(push_constant) uniform PC {
+    uint n_channels;   // NG_HC_DIM
+    uint n_hist;       // NG_HIST
+} pc;
+
+void main() {
+    const uint channel = gl_GlobalInvocationID.x;
+    if (channel >= pc.n_channels) return;
+
+    // COLUMN-MAJOR: the channel is the outer index, its n_hist rows contiguous within it.
+    const uint base = channel * pc.n_hist;
+    for (uint row = 0u; row + 1u < pc.n_hist; ++row) bh.v[base + row] = bh.v[base + row + 1u];
+    // The new value lands in the LAST slot: the column is newest-at-the-end.
+    bh.v[base + pc.n_hist - 1u] = bn.v[channel];
+}

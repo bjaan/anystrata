@@ -34,7 +34,8 @@ PORTED = {"s2_gemv", "dequant_s2", "native_quantize_q8_1", "native_mmvq", "nativ
           "iq_dequant_gu_f16",     # the gate/up half; same decode, interleaved destination
           "moe_combine",           # NOT strata::prefill::moe_combine — prefill.cpp:4478 calls this one
           "native_qsa_indexer_append", "native_qsa_indexer_append_steps",
-          "native_qsa_indexer_append_batch"}   # all four modes share one shader (pc.mode)
+          "native_qsa_indexer_append_batch",   # all four modes share one shader (pc.mode)
+          "ple_history_advance"}               # the column shift; Qwen4's PLE path
 HOST_DEFINED = {"cvec", "native_mmvq_supported", "native_mmvq_ids_supported", "native_mmvq_il_supported",
                 # Phase 7.1: host-side capability/byte queries transcribed verbatim into missing.cpp.
                 "native_q8_1_bytes", "native_q8_1_il_bytes",

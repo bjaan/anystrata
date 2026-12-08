@@ -82,6 +82,7 @@ header helpers, one row per header) | `n/a` (decision `n/a`).
 | qsa_prompt_attn_batch / qsa_decode_attn_split (set_imma host-side) | qsa_prompt_attn.hpp | src/kernels/cuda/qsa_prompt_attn.cu | qsa_prompt_attn_parity.cpp | `mma` (int8 IMMA), `cp.async`, `asm volatile`, `__shfl`, `__shared__`, `__ldg` | fp32-fallback (docs/AMD_HIP.md: prompt QSA attention runs the FP32 kernel without tensor cores; STRATA_HIP_WMMA gfx11/gfx12 paths n/a on gfx1013) | todo |
 | native_qsa_rms_norm_weighted / _grouped / gate_apply | native_qsa.hpp | src/kernels/cuda/native_qsa.cu | qsa_parity.cpp | `__shfl`, `__shared__` | translate | todo |
 | native_qsa_score | native_qsa_score.hpp | src/kernels/cuda/native_qsa_score.cu | qsa_scores_parity.cpp | `mma`, `asm volatile`, `__shared__` | fp32-fallback (ordered-FP32 scorer, as on HIP without matrix cores) | todo |
+| ple_history_advance | ple.hpp | src/kernels/cuda/ple.cu:46 | pack_ple_history_vk_parity.cpp | none | translate | **ported+parity-green** — vulkan/src/pack/kernels/ple_history.comp, ple_history_vk.cpp. A column shift with no arithmetic; NG_HC_DIM is geometry-dependent so it static_asserts against kCompiledGeometry |
 | native_qsa_indexer_append_steps_layers | native_qsa_indexer.hpp | src/kernels/cuda/native_qsa_indexer.cu:300 | qsa_slots_parity.cpp | `__shfl`, `__shared__` | translate | todo |
 | native_flash_attn_short_step | native_flash_attn.hpp | src/kernels/cuda/native_flash_attn.cu | none (covered via batch_rows_parity) | `__shfl`, `__shared__` | translate | todo |
 | rope_neox_pair / rope_neox_apply | rope.hpp | src/kernels/cuda/rope.cu | rope_parity.cpp | none | translate | todo |
@@ -93,7 +94,7 @@ header helpers, one row per header) | `n/a` (decision `n/a`).
 | native_router_top10 / _multi / native_router_topk / native_route_resident | native_router.hpp | src/kernels/cuda/native_router.cu | router_top10_parity.cpp, route_resident_parity.cu | `__shfl` | translate | todo |
 | route_prior_top10 | route_prior.hpp | src/kernels/cuda/route_prior.cu | route_window_parity.cpp | `__shfl` | translate | todo |
 | quantize_q8_0 / _scaled / dequant_q8_0 / quantize_q8_K / dequant_q8_K | quantize_act.hpp | src/kernels/cuda/quantize_act.cu | quantize_act_parity.cpp | `__shfl` | translate | todo |
-| ple_block / ple_block_projected / ple_history_advance (native-mode setters host-side) | ple.hpp | src/kernels/cuda/ple.cu | ple_parity.cpp, ple_fp8_parity.cpp, ple_q5_parity.cpp | `__shfl`, `__shared__` | translate | todo |
+| ple_block / ple_block_projected (native-mode setters host-side) | ple.hpp | src/kernels/cuda/ple.cu | ple_parity.cpp, ple_fp8_parity.cpp, ple_q5_parity.cpp | `__shfl`, `__shared__` | translate | todo |
 | native_ple_postops / _batch / _batch_snap | native_ple_postops.hpp | src/kernels/cuda/native_ple_postops.cu | ple_parity.cpp | `__shfl`, `__shared__` | translate | todo |
 | ngram: PleTable open/gather/prefetch + format table (host-side file IO, no device kernel) | ngram.hpp | (host; no cuda .cu) | ple_parity.cpp (indirect) | none | host-free (compiled-unchanged) | n/a |
 | q8_1_finite / q8_1_quant / q8_1_ds (inline device helpers) | q8_1_finite.hpp | (header-inline; s2*/iq .cu) | (exercised via gemv parity) | none | translate (compiled with consumers) | todo |
