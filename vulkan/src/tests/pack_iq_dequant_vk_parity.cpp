@@ -342,6 +342,85 @@ int run_probe() {
     return 0;
 }
 
+// iq_dequant_gu_f16: the gate/up half.  The decode is identical to iq_dequant_f16's; only the destination
+// differs — r = i/per_row, c = i%per_row, dst = ((2r+parity)*per_row + c)*QK_K, so gate and up INTERLEAVE.
+int run_gu_case(const char* name, int64_t n_ff, int64_t n_embd, uint32_t seed, int type) {
+    const int64_t per_row = n_embd / 256;
+    const int64_t total = n_ff * per_row;
+    const int64_t bbytes = type == 13 ? Q5_BLOCK_BYTES : type == 23 ? IQ4XS_BLOCK_BYTES
+                          : type == 14 ? Q6K_BLOCK_BYTES : BLOCK_BYTES;
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int> byte_d(0, 255);
+
+    auto fill = [&](std::vector<uint8_t>& blob) {
+        for (int64_t ib = 0; ib < total; ++ib) {
+            uint8_t* b = blob.data() + (size_t) ib * (size_t) bbytes;
+            for (int i = 0; i < (int) bbytes; ++i) b[i] = uint8_t(byte_d(rng));
+        }
+    };
+    std::vector<uint8_t> gate((size_t) total * (size_t) bbytes), up((size_t) total * (size_t) bbytes);
+    fill(gate);
+    fill(up);
+
+    vk::Arena& arena = vk::Arena::instance();
+    const uint64_t s_src = (uint64_t) total * (uint64_t) bbytes;
+    // Gate AND up interleave: 2*n_ff rows of n_embd each.
+    const uint64_t s_dst = (uint64_t) n_ff * 2 * (uint64_t) n_embd * 4;
+    const uint64_t dg = arena.alloc(s_src), du = arena.alloc(s_src), dd = arena.alloc(s_dst);
+    vk::copy_h2d((void*)(uintptr_t) dg, gate.data(), s_src, (void*) nullptr);
+    vk::copy_h2d((void*)(uintptr_t) du, up.data(), s_src, (void*) nullptr);
+    vk::fill_d((void*)(uintptr_t) dd, 0xFE, s_dst, (void*) nullptr);
+
+    kernels::iq_dequant_gu_f16(type, (const void*) strata_vk_compat::wrap((vk::DevicePtr) dg),
+                               (const void*) strata_vk_compat::wrap((vk::DevicePtr) du), n_ff, n_embd,
+                               (uint16_t*) strata_vk_compat::wrap((vk::DevicePtr) dd), (void*) nullptr, nullptr);
+
+    std::vector<uint32_t> got((size_t) n_ff * 2 * (size_t) n_embd, 0u);
+    vk::copy_d2h(got.data(), (void*)(uintptr_t) dd, s_dst, (void*) nullptr);
+
+    // The reference: for each parity and each i, the INTERLEAVED destination.  Only Q4_K is decoded here —
+    // the point of this test is the LAYOUT, not the decode (which run_case already covers per type).
+    long long bad = 0;
+    size_t first_at = 0;
+    bool seen = false;
+    if (type == 12) {
+        for (int parity = 0; parity < 2; ++parity) {
+            const std::vector<uint8_t>& src = parity ? up : gate;
+            for (int64_t i = 0; i < total; ++i) {
+                const uint8_t* b = src.data() + (size_t) i * (size_t) bbytes;
+                const float dall = f16_to_f32(uint16_t(b[0] | (b[1] << 8)));
+                const float dmin = f16_to_f32(uint16_t(b[2] | (b[3] << 8)));
+                const int64_t r = i / per_row, c = i % per_row;
+                const int64_t dst_base = ((2 * r + parity) * per_row + c) * QK_K;
+                for (int tid = 0; tid < 32; ++tid) {
+                    const int il = tid / 8, ir = tid % 8, is = 2 * il;
+                    uint8_t sc1, m1, sc2, m2;
+                    ref_get_scale_min_k4(is + 0, b + 4, sc1, m1);
+                    ref_get_scale_min_k4(is + 1, b + 4, sc2, m2);
+                    const float d1 = dall * float(sc1), m1f = dmin * float(m1);
+                    const float d2 = dall * float(sc2), m2f = dmin * float(m2);
+                    const uint8_t* q = b + 16 + 32 * il + 4 * ir;
+                    for (int l = 0; l < 4; ++l) {
+                        const int oi = 64 * il + 4 * ir + l;
+                        const uint16_t wlo = ref_f16(d1 * float(q[l] & 0xF) - m1f);
+                        const uint16_t whi = ref_f16(d2 * float(q[l] >> 4) - m2f);
+                        const uint16_t glo = (uint16_t) (got[(size_t) dst_base + oi] & 0xFFFFu);
+                        const uint16_t ghi = (uint16_t) (got[(size_t) dst_base + oi + 32] & 0xFFFFu);
+                        if (glo != wlo || ghi != whi) {
+                            if (!seen) { first_at = (size_t) (dst_base + oi); seen = true; }
+                            ++bad;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    const std::string note = seen ? (" (first at " + std::to_string(first_at) + ")") : std::string();
+    const bool pass = bad == 0;
+    std::printf("%-32s: %s%s %s\n", name, pass ? "exact" : "MISMATCH", note.c_str(), pass ? "PASS" : "FAIL");
+    return pass ? 0 : 1;
+}
+
 }  // namespace
 
 int main() {
@@ -374,6 +453,10 @@ int main() {
     bad += run_case("iq_dequant_f16 Q6_K (1 block)", 1, 127, 14);
     bad += run_case("iq_dequant_f16 Q6_K (8 blocks)", 8, 131, 14);
     bad += run_case("iq_dequant_f16 Q6_K (256 blocks)", 256, 137, 14);
+
+    // The gate/up variant: the INTERLEAVED destination is what this checks.
+    bad += run_gu_case("iq_dequant_gu_f16 Q4_K (gu)", 4, 256, 149, 12);
+    bad += run_gu_case("iq_dequant_gu_f16 Q4_K (gu, wider)", 8, 512, 151, 12);
 
     std::printf("pack_iq_dequant_vk_parity %s\n", bad ? "FAIL" : "PASS");
     return bad ? 1 : 0;

@@ -44,7 +44,14 @@ layout(push_constant) uniform PC {
     uint ty;         // the ggml type: 12 Q4_K, 13 Q5_K, 23 IQ4_XS, 14 Q6_K
     uint n_blocks;   // super-blocks; each holds 256 weights
     uint has_scale;  // whether binding 2 holds a real scale (the NVFP4 tail)
+    uint per_row;    // gu mode: super-blocks per row (n_embd/256). 0 selects the flat mode.
+    uint parity;     // gu mode: 0 = gate, 1 = up.  The launcher does one launch per parity.
 } pc;
+
+// The gu variant (iq_dequant_gu_f16, kernels.cu:3560) reuses the SAME decode and differs only in where it
+// writes: r = i/per_row, c = i%per_row, parity from blockIdx.y, dst = ((2r+parity)*per_row + c)*QK_K — gate
+// and up INTERLEAVED per super-block.  The launcher does TWO launches (one per parity), each binding that
+// parity's source at 0, which matches CUDA's blockIdx.y exactly and keeps the decode free of branches.
 
 // f32 -> f16 bits, round-to-nearest-even.  __float2half is RNE with overflow to infinity and a NaN kept as
 // a NaN — the same encoder every other kernel in this port uses.
@@ -161,6 +168,17 @@ void main() {
     const int tid = int(gl_LocalInvocationID.x);
     if (ibs >= pc.n_blocks) return;
 
+    // The destination's super-block offset.  Flat mode is ibs*256.  The gu variant interleaves gate and up:
+    // r = i/per_row, c = i%per_row, dst = ((2r + parity)*per_row + c)*QK_K (kernels.cu:2509).
+    uint dst_base;
+    if (pc.per_row != 0u) {
+        const uint r = ibs / pc.per_row;
+        const uint c = ibs % pc.per_row;
+        dst_base = ((2u * r + pc.parity) * pc.per_row + c) * 256u;
+    } else {
+        dst_base = ibs * 256u;
+    }
+
     // Each super-block is 256 weights.  Q4_K stores them in 144 bytes = 36 uint words.
     const uint base = ibs * 36u;
 
@@ -192,8 +210,8 @@ void main() {
             const uint byte = (w >> (8u * uint(byte_i % 4u))) & 0xFFu;
             const float lo = float(int(byte) & 0xF);
             const float hi = float(int(byte) >> 4);
-            store_half(ibs * 256u + uint(64 * il + 4 * ir + l), d1 * lo - m1);
-            store_half(ibs * 256u + uint(64 * il + 4 * ir + l + 32), d2 * hi - m2);
+            store_half(dst_base + uint(64 * il + 4 * ir + l), d1 * lo - m1);
+            store_half(dst_base + uint(64 * il + 4 * ir + l + 32), d2 * hi - m2);
         }
     } else if (pc.ty == 13u) {
         // --- Q5_K: kernels.cu:2328.  block_q5_K is 176 bytes = dm@0(4) + scales@4(12) + qh@16(32) +
@@ -224,7 +242,7 @@ void main() {
             const float c0 = code_lo(q5_base, ql_off, qh_off, hm);
             const float c1 = code_lo(q5_base, ql_off + 1, qh_off, hm);
             hm <<= 1;
-            const uint out_base = ibs * 256u + uint(64 * il + 2 * ir);
+            const uint out_base = dst_base + uint(64 * il + 2 * ir);
             store_half(out_base + 0u, d1 * c0 - m1);
             store_half(out_base + 1u, d1 * c1 - m1);
             // The high nibbles use the SAME bytes with the mask shifted once (hm <<= 1 above).
@@ -254,7 +272,7 @@ void main() {
 
         // qs@8 = words 2..33.
         const int q_off = 16 * ib + 4 * il;
-        const uint out_base = ibs * 256u + uint(32 * ib + 4 * il);
+        const uint out_base = dst_base + uint(32 * ib + 4 * il);
         for (int j = 0; j < 4; ++j) {
             const int byte_i = q_off + j;
             const uint w = bs.v[iq_base + 2u + uint(byte_i / 4)];
@@ -294,7 +312,7 @@ void main() {
             const int c64 = int(((ql0 >> 4) | ((((qh >> 4) & 3u) << 4)))) - 32;
             const int c96 = int(((ql32 >> 4) | ((((qh >> 6) & 3u) << 4)))) - 32;
 
-            const uint out_base = ibs * 256u + uint(128 * ip + il);
+            const uint out_base = dst_base + uint(128 * ip + il);
             store_half(out_base + 0u, d * float(sc0) * float(c0));
             store_half(out_base + 32u, d * float(sc2) * float(c32));
             store_half(out_base + 64u, d * float(sc4) * float(c64));

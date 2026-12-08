@@ -29,7 +29,7 @@ LEDGER = os.path.join(ROOT, "vulkan", "PORT-STATUS.md")
 # ---- PORTED: entry points with a real Vulkan launcher — the PORT-STATUS
 # 'ported+parity-green' rows (s2_gemv, dequant_s2). These must NOT be trapped.
 PORTED = {"s2_gemv", "dequant_s2", "native_quantize_q8_1", "native_mmvq", "native_mmvq_slots",
-          "iq_dequant_f16"}   # Phase 7.1: the first strata::kernels trap ported — Qwen4's pack path calls it
+          "iq_dequant_f16", "iq_dequant_gu_f16"}   # Phase 7.1: the first strata::kernels traps ported — Qwen4's pack path calls both
                               # (prefill.cpp:4357).  Only ggml type 12 (Q4_K) is decoded so far; the launcher
                               # refuses any other type BY NAME rather than decoding it wrong.
 

@@ -139,7 +139,6 @@ namespace strata::kernels { void hc_q8_to_bf16(const void * p0, const float * p1
 namespace strata::kernels { void ident_hits(const int32_t * p0, int p1, int32_t * p2, int32_t * p3, int32_t * p4, void * p5) { strata::vk_engine::missing("strata::kernels::ident_hits"); } }
 namespace strata::kernels { void indexer_key_append(const float * p0, const int32_t * p1, int32_t p2, const float * p3, float p4, const QsaIndexerBuffers & p5, const QsaShapes & p6, const float * p7, const float * p8, void * p9) { strata::vk_engine::missing("strata::kernels::indexer_key_append"); } }
 namespace strata::kernels { void iq_dequant_f32(int p0, const void * p1, int64_t p2, float * p3, void * p4) { strata::vk_engine::missing("strata::kernels::iq_dequant_f32"); } }
-namespace strata::kernels { void iq_dequant_gu_f16(int p0, const void * p1, const void * p2, int64_t p3, int64_t p4, uint16_t * p5, void * p6, const float * p7) { strata::vk_engine::missing("strata::kernels::iq_dequant_gu_f16"); } }
 namespace strata::kernels { void iq_embed_rows(int p0, const void * p1, size_t p2, const int32_t * p3, int64_t p4, int64_t p5, float * p6, void * p7) { strata::vk_engine::missing("strata::kernels::iq_embed_rows"); } }
 namespace strata::kernels { void iq_mmvq(int p0, const void * p1, const void * p2, float * p3, int p4, int p5, int p6, void * p7) { strata::vk_engine::missing("strata::kernels::iq_mmvq"); } }
 namespace strata::kernels { void iq_mmvq_ids(int p0, const MmvqIds & p1, int p2, int p3, int p4, void * p5) { strata::vk_engine::missing("strata::kernels::iq_mmvq_ids"); } }

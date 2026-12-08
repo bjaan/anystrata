@@ -22,7 +22,8 @@ namespace {
 #include "iq_dequant.spv.h"
 
 const vk::Kernel& pl_iq_dequant() {
-    static const vk::Kernel k = vk::kernel_load("iq_dequant", iq_dequant_spv, iq_dequant_spv_len, 3, 12, 32, false);
+    // Five push-constant fields now: ty, n_blocks, has_scale, out_base, stride.
+    static const vk::Kernel k = vk::kernel_load("iq_dequant", iq_dequant_spv, iq_dequant_spv_len, 3, 20, 32, false);
     return k;
 }
 
@@ -68,9 +69,41 @@ void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stre
     // SRC holds 144 bytes per super-block for Q4_K; DST is one uint per weight.
     const uint64_t sizes[3] = {(uint64_t) n_blocks * (uint64_t) block_bytes(t), (uint64_t) n * 4, has_scale ? 4 : 4};
 
-    const uint32_t pc[3] = {(uint32_t) t, (uint32_t) n_blocks, has_scale ? 1u : 0u};
+    const uint32_t pc[5] = {(uint32_t) t, (uint32_t) n_blocks, has_scale ? 1u : 0u, 0u, 0u};
     // Writes DST only.
     vk::kernel_launch_sized_rw(pl_iq_dequant(), (uint32_t) n_blocks, bufs, sizes, 1u << 1, 3, pc);
+}
+
+// iq_dequant_gu_f16 (kernels.cu:3560): the gate/up half.  The decode is IDENTICAL to iq_dequant_f16's; only
+// the destination differs — r = i/per_row, c = i%per_row, parity from blockIdx.y, dst = ((2r+parity)*per_row
+// + c)*QK_K, so gate and up INTERLEAVE per super-block.  Two launches, one per parity, each binding that
+// parity's source at 0 — which matches CUDA's blockIdx.y exactly and keeps the shader free of branches.
+void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst,
+                       void* stream, const float* tail) {
+    (void) stream;
+    if (n_embd % 256 != 0 || !type_ported(t)) {
+        strata::vk_engine::missing("strata::kernels::iq_dequant_gu_f16 (type or n_embd not servable here)");
+        return;
+    }
+    const int64_t per_row = n_embd / 256;
+    const int64_t total = n_ff * per_row;          // super-blocks per parity
+    const uint64_t do_ = strata_vk_compat::off(dst);
+    const uint64_t to = tail ? strata_vk_compat::off(tail) : do_;
+
+    for (int parity = 0; parity < 2; ++parity) {
+        const void* src = parity ? up : gate;
+        const uint64_t so = strata_vk_compat::off(src);
+        const uint64_t bufs[3] = {so, do_, to};
+        // The output holds gate AND up INTERLEAVED: 2*n_ff rows of n_embd each.  Sizing it n_ff*n_embd
+        // declared half the range the kernel writes and the runtime clamped the tail — measured: with
+        // per_row=1 the third block's destination fell outside the span.
+        const uint64_t sizes[3] = {(uint64_t) total * (uint64_t) block_bytes(t),
+                                   (uint64_t) n_ff * 2 * (uint64_t) n_embd * 4, tail ? 8 : 4};
+
+        // The shader derives r = i/per_row and c = i%per_row itself, so only per_row and parity are passed.
+        const uint32_t pc[5] = {(uint32_t) t, (uint32_t) total, 0u, (uint32_t) per_row, (uint32_t) parity};
+        vk::kernel_launch_sized_rw(pl_iq_dequant(), (uint32_t) total, bufs, sizes, 1u << 1, 3, pc);
+    }
 }
 
 }  // namespace strata::kernels
