@@ -384,6 +384,10 @@ strata_vk_kernel(iq_dequant SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels
 strata_vk_kernel(k_moe_combine SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP k_moe_combine.comp LAUNCHER src/pack/kernels/k_moe_combine_vk.cpp)
 strata_vk_kernel(qsa_indexer_append SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP qsa_indexer_append.comp LAUNCHER src/pack/kernels/qsa_indexer_append_vk.cpp)
 strata_vk_kernel(ple_history SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP ple_history.comp LAUNCHER src/pack/kernels/ple_history_vk.cpp)
+strata_vk_kernel(qsa_decode_attn SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP qsa_decode_attn.comp LAUNCHER src/pack/kernels/qsa_decode_attn_vk.cpp)
+# Phase 7.1: qsa_decode_attn_batch, KV MODE 0 (fp16 pools) — the engine's DEFAULT configuration, since kv_q4
+# and kv_int8 both default to FALSE.  TWO LAUNCHES by pc.mode: the chunk kernel then the merge.  The other three
+# KV modes refuse by name.
 # Phase 7.1: ple_history_advance (ple.cu:46) — a column shift, the simplest kernel in the port but on Qwen4's
 # PLE path.  NG_HC_DIM is GEOMETRY-DEPENDENT (NG_HC * n_embd), so it static_asserts against kCompiledGeometry.
 # Phase 7.1: native_qsa_indexer_append (native_qsa_indexer.cu:335) — ONE block of 256 threads.  Its D=128,
@@ -1226,6 +1230,7 @@ set(VK_PACK_PORTED_KERNELS
   strata_vk_kernel_k_moe_combine
   strata_vk_kernel_qsa_indexer_append
   strata_vk_kernel_ple_history
+  strata_vk_kernel_qsa_decode_attn
   strata_vk_kernel_gr_write_norm_rs
   strata_vk_kernel_gdn_rec)
 target_link_libraries(anystrata-pack-vk PRIVATE
@@ -1604,6 +1609,14 @@ add_executable(pack_ple_history_vk_parity src/tests/pack_ple_history_vk_parity.c
 target_include_directories(pack_ple_history_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(pack_ple_history_vk_parity PRIVATE strata_vk_kernel_ple_history strata_vk_runtime strata_vk_compat)
 add_test(NAME pack_ple_history_vk_parity COMMAND pack_ple_history_vk_parity)
+
+# Phase 7.1: qsa_decode_attn_batch (KV mode 0).  Both G values are tested — 12 for Flash-Next's 24 heads and 8
+# for Qwen4's 16 — since a hardcoded G passes one and fails the other.  The unresident case exercises the mask:
+# a page of -1 must be masked, not read from before the pool.
+add_executable(pack_qsa_decode_attn_vk_parity src/tests/pack_qsa_decode_attn_vk_parity.cpp)
+target_include_directories(pack_qsa_decode_attn_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(pack_qsa_decode_attn_vk_parity PRIVATE strata_vk_kernel_qsa_decode_attn strata_vk_runtime strata_vk_compat strata_vk_stubs)
+add_test(NAME pack_qsa_decode_attn_vk_parity COMMAND pack_qsa_decode_attn_vk_parity)
 
 # Phase 7.1: gr_write_norm_rs — R starts NON-ZERO because the update is an FMA onto the EXISTING value; a
 # zeroed buffer would hide whether the port accumulates or assigns.  Both runtime strides (inj_ld, ldx) are
