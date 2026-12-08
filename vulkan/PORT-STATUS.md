@@ -20,6 +20,7 @@ header helpers, one row per header) | `n/a` (decision `n/a`).
 |---|---|---|---|---|---|---|
 | s2_gemv (variants s2_gemv_fast, s2_gemv_quads) | s2_gemv.hpp / s_gemv.hpp | src/kernels/cuda/s2_gemv.cu, s2_gemv_fast.cu, s2_gemv_quads.cu | s2_gemv_parity.cpp | `__shared__` (variants), `__constant__` (fast), `__ldg` | translate | **ported+parity-green** (vulkan/src/kernels/s2_gemv.comp, s2_gemv_vk.cpp, s2_gemv_vk_parity.cpp) |
 | dequant_s2 | dequant_s2.hpp | src/kernels/cuda/dequant_s2.cu | dequant_s2_parity.cpp | none | translate | **ported+parity-green** (vulkan/src/kernels/dequant_s2.comp, dequant_s2_vk.cpp, dequant_s2_vk_parity.cpp) |
+| iq_dequant_f16 | iq_kernels.hpp | src/kernels/cuda/iq_kernels.cu:3529 | pack_iq_dequant_vk_parity.cpp | none (Q4_K only) | translate | **ported+parity-green** for ggml type 12 — vulkan/src/pack/kernels/iq_dequant.comp, iq_dequant_vk.cpp, tests/pack_iq_dequant_vk_parity.cpp. Qwen4-35B-A3B's pack path calls it (prefill.cpp:4357); the other three types its UD-Q4_K_M needs (Q5_K 13, IQ4_XS 23, Q6_K 14) are NOT ported and the launcher refuses them BY NAME rather than decoding wrong |
 | s2_gemv_q8 | s2_gemv_q8.hpp | src/kernels/cuda/s2_gemv_q8.cu | s2_gemv_q8_parity.cpp | `__shared__` | translate | todo |
 | s_gemv | s_gemv.hpp | src/kernels/cuda/s_gemv.cu | s_gemv_parity.cpp | `__shfl`, `__shared__`, `__ldg`, `__constant__` | translate | todo |
 | s_gemv_split / s_gemv_split_async | s_gemv.hpp | src/kernels/cuda/s_gemv.cu | s_gemv_parity.cpp | `__shfl`, `__shared__` | translate | todo |
@@ -39,7 +40,7 @@ header helpers, one row per header) | `n/a` (decision `n/a`).
 | native_gr_rms_norm_weighted / _multi | native_gr_norm.hpp | src/kernels/cuda/native_gr_norm.cu | gr_multi_parity.cpp | `__shfl`, `__shared__` | translate | todo |
 | native_gr_down_silu / pre_gated / _multi / post / post_multi | native_gr_postops.hpp | src/kernels/cuda/native_gr_postops.cu | gr_multi_parity.cpp | none | translate | todo |
 | quantize_q8_1_rows / iq_mmvq / iq_mmvq_slots / iq_mmvq_ids | iq_kernels.hpp | src/kernels/cuda/iq_kernels.cu | iq_parity.cpp, iq_multi_parity.cpp | `__shfl`, `__shared__` | translate | todo |
-| iq_dequant_f16 / iq_dequant_f32 / iq_embed_rows / iq_dequant_gu_f16 | iq_kernels.hpp | src/kernels/cuda/iq_kernels.cu | iq_parity.cpp | `__shfl`, `__shared__` | translate | todo |
+| iq_dequant_f32 / iq_embed_rows / iq_dequant_gu_f16 | iq_kernels.hpp | src/kernels/cuda/iq_kernels.cu | iq_parity.cpp | `__shfl`, `__shared__` | translate | todo |
 | iq_xmx_grouped | iq_kernels.hpp | src/kernels/cuda/iq_kernels.cu | native_grouped_parity.cpp | `mma` (matrix-instruction path) | fp32-fallback (docs/AMD_HIP.md: matrix instructions have an ordered-FP32 fallback; CMakeLists.txt tf32-mma fallback at sm_75) | todo |
 | native_expert_grouped (the grouped launch) | iq_kernels.hpp | src/kernels/cuda/iq_kernels.cu | native_expert_parity.cpp, native_grouped_parity.cpp | `__shfl`, `__shared__` | translate | todo |
 | native_q8_0_packed_enabled/_eligible (the packed launch opt: enabled=env verbatim, eligible=false here — plain mmvq serves all shapes; pack/register/pack_host stay named traps) | native_mmvq.hpp | src/kernels/cuda/native_mmvq.cu | — | none | host (free) | host-defined (missing.cpp, Phase 7.1) |
