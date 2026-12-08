@@ -1,0 +1,167 @@
+// vulkan/src/pack/kernels/qsa_block_topk.comp — strata::kernels::qsa_block_topk: the indexer's top-k selection.
+//
+// Line-by-line translation of src/kernels/cuda/qsa_select.cu:63 block_topk_kernel with its launcher at :1934.
+// prefill.cpp:3161 calls it UNCONDITIONALLY, so a trap here ends the run — it cannot be declined.
+//
+// ONE BLOCK of 256 threads (TOPK_T) per query. The selection is a RADIX SELECT: find the largest 32-bit key
+// threshold such that at least `width` cells are at or above it, taking cells equal to the threshold from the
+// LOWEST index first.
+//
+//   if (n_kv <= width) { for j: out[j] = j; return; }
+//       -> WHEN EVERYTHING FITS the answer is the IDENTITY, ascending. A port that ran the radix path anyway
+//          would still be right but slower; one that returned nothing would select no cells at all.
+//   weight(b) = b < n_bid ? R : (n_kv - n_bid*R)
+//       -> the LAST block may be PARTIAL, so it contributes fewer cells than a complete one. Counting it as R
+//          would over-select.
+//   order_key(s): NaN -> 0; else the IEEE bits with the sign flipped for positives and inverted for negatives
+//       -> A TOTAL ORDER over floats where larger is larger, INCLUDING negatives and NaN. Comparing the raw bits
+//          directly would rank negative scores above positive ones.
+//   the radix loop: 8 bits at a time from shift 24 down, a shared histogram of 256 buckets
+//       -> four passes over the keys, each narrowing the threshold by one byte.
+//   eq_budget = width - above; cells equal to thr that fit, LOWEST INDEX FIRST
+//       -> ties break toward the lower block index, which is what makes the selection deterministic.
+//   two exclusive prefixes (s_a for "above", s_b for "equal"), then a third for the per-thread write position
+//       -> three sequential scans by thread 0, each followed by a barrier. GLSL has no __syncthreads inside a
+//          divergent branch, so every barrier here is at workgroup scope like CUDA's.
+//   out[wpos++] = b*R + c for the cells above, and for the equal ones while eq_left > 0
+//       -> each selected block contributes R consecutive CELL indices (or fewer for the partial last one).
+#version 450
+
+layout(local_size_x = 256) in;   // TOPK_T (qsa_select.cu:25)
+
+layout(std430, binding = 0) readonly buffer SCORES { float v[]; } bsc;  // [nq][max_blocks]
+layout(std430, binding = 1) readonly buffer STEPS { int v[]; } bs;      // [nq][kStepCount]
+layout(std430, binding = 2) buffer IDS { int v[]; } bid;                // [nq][cap]
+
+// The shared state. File scope: GLSL forbids `shared` in a nested scope.
+shared int hist[256];
+shared int s_a[256], s_b[256];
+shared int s_digit, s_above;
+
+layout(push_constant) uniform PC {
+    uint max_blocks;
+    uint cap;
+    uint r;   // idx_block: cells per block (4)
+} pc;
+
+// weight (qsa_select.cu:84): the last block may be PARTIAL, so it contributes fewer cells than a complete one.
+// Counting it as R would over-select.
+int weight(int b, int n_bid, int n_kv, uint r) {
+    return (b < n_bid) ? int(r) : (n_kv - n_bid * int(r));
+}
+
+// order_key (qsa_select.cu:27): a TOTAL ORDER over floats, larger is larger, NaN lowest.
+uint order_key(float s) {
+    const float v = s + 0.0;
+    if (!(v == v)) return 0u;
+    const uint b = floatBitsToUint(v);
+    return (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u);
+}
+
+void main() {
+    const int t = int(gl_LocalInvocationID.x);
+    const uint qi = gl_WorkGroupID.x;
+
+    const int n_kv = bs.v[int(qi) * 4 + 1];   // kStepNKv
+    const int n_bid = bs.v[int(qi) * 4 + 2];  // kStepNBid
+    const int width = bs.v[int(qi) * 4 + 3];  // kStepWidth
+    const uint out_base = qi * pc.cap;
+
+    // WHEN EVERYTHING FITS the answer is the identity, ascending.
+    if (n_kv <= width) {
+        // Cell counts are far below 2^31, so uint arithmetic is identical to CUDA's int64_t here.
+        for (int j = t; j < n_kv; j += 256) bid.v[out_base + uint(j)] = j;
+        return;
+    }
+
+    const uint sc_base = qi * pc.max_blocks;
+    const int nb = n_bid + 1;   // blocks 0..n_bid, the last possibly empty
+    const int per = (nb + 255) / 256;
+    const int b0 = t * per;
+    const int b1 = (b0 + per < nb) ? b0 + per : nb;
+
+    // ---- radix select: the largest key thr with (cells with key >= thr) >= width, 8 bits at a time.
+    uint prefix = 0u;
+    int above = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = t; i < 256; i += 256) hist[i] = 0;
+        barrier();
+        // CUDA masks each key by the PREFIX already fixed (qsa_select.cu:89-94), so only keys matching it on the
+        // higher bytes contribute to this byte's histogram. Counting every key would corrupt it after pass one.
+        const uint hi_mask = (shift == 24) ? 0u : (0xFFFFFFFFu << uint(shift + 8));
+        for (int b = b0; b < b1; ++b) {
+            const int w = weight(b, n_bid, n_kv, pc.r);
+            if (w == 0) continue;
+            const uint k = order_key(bsc.v[sc_base + uint(b)]);
+            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(hist[(k >> uint(shift)) & 0xFFu], w);
+        }
+        barrier();
+        // The downward walk starts at `above` — the cells already known to be strictly above — and stops at d > 0.
+        if (t == 0) {
+            int cum = above, d = 255;
+            for (; d > 0; --d) {
+                if (cum + hist[d] >= width) break;
+                cum += hist[d];
+            }
+            s_digit = d;
+            s_above = cum;
+        }
+        barrier();
+        prefix |= (uint(s_digit) << uint(shift));
+        above = s_above;
+        barrier();
+    }
+    const uint thr = prefix;
+    const int eq_budget = width - above;   // cells equal to thr that fit, lowest index first
+
+    // ---- per-thread counts of cells above and at the threshold, then their exclusive prefixes.
+    int gt = 0, eq = 0;
+    for (int b = b0; b < b1; ++b) {
+        const int w = weight(b, n_bid, n_kv, pc.r);
+        if (w == 0) continue;
+        const uint k = order_key(bsc.v[sc_base + uint(b)]);
+        if (k > thr) gt += w;
+        else if (k == thr) eq += w;
+    }
+    s_a[t] = gt;
+    s_b[t] = eq;
+    barrier();
+    if (t == 0) {
+        int ag = 0, ae = 0;
+        for (int i = 0; i < 256; ++i) {
+            const int g = s_a[i], e = s_b[i];
+            s_a[i] = ag; s_b[i] = ae;
+            ag += g; ae += e;
+        }
+    }
+    barrier();
+
+    const int eq_before = s_b[t];
+    int my_eq = eq_budget - eq_before;
+    if (my_eq < 0) my_eq = 0;
+    if (my_eq > eq) my_eq = eq;
+    const int sel = gt + my_eq;
+    barrier();
+    s_a[t] = sel;
+    barrier();
+    if (t == 0) {
+        int a = 0;
+        for (int i = 0; i < 256; ++i) { const int c = s_a[i]; s_a[i] = a; a += c; }
+    }
+    barrier();
+
+    // ---- write the selected cells: those above first, then the equal ones lowest-index-first.
+    int wpos = s_a[t];
+    int eq_left = my_eq;
+    for (int b = b0; b < b1; ++b) {
+        const int w = weight(b, n_bid, n_kv, pc.r);
+        if (w == 0) continue;
+        const uint k = order_key(bsc.v[sc_base + uint(b)]);
+        if (k > thr) {
+            for (int c = 0; c < w; ++c) bid.v[out_base + uint(wpos++)] = int(b * int(pc.r) + c);
+        } else if (k == thr) {
+            for (int c = 0; c < w && eq_left > 0; ++c, --eq_left)
+                bid.v[out_base + uint(wpos++)] = int(b * int(pc.r) + c);
+        }
+    }
+}
