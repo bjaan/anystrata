@@ -91,15 +91,18 @@ float f16_to_f32(uint16_t h) {
     float r; std::memcpy(&r, &bits, 4); return r;
 }
 
-int run_case(const char* name, int64_t n_blocks, uint32_t seed) {
+constexpr int64_t Q5_BLOCK_BYTES = 176;   // dm@0(4) + scales@4(12) + qh@16(32) + qs@48(128)
+
+int run_case(const char* name, int64_t n_blocks, uint32_t seed, int type = 12) {
     const int64_t n = n_blocks * QK_K;
+    const int64_t bbytes = type == 13 ? Q5_BLOCK_BYTES : BLOCK_BYTES;
     std::mt19937 rng(seed);
     std::uniform_int_distribution<int> byte_d(0, 255);
 
     // Build the blocks: dm as two halves packed into 4 bytes, scales[12], qs[128].
-    std::vector<uint8_t> blob((size_t) n_blocks * BLOCK_BYTES, 0);
+    std::vector<uint8_t> blob((size_t) n_blocks * (size_t) bbytes, 0);
     for (int64_t ib = 0; ib < n_blocks; ++ib) {
-        uint8_t* b = blob.data() + (size_t) ib * BLOCK_BYTES;
+        uint8_t* b = blob.data() + (size_t) ib * (size_t) bbytes;
         // dm: half d, half dmin.  Use representable halves so the reference and the shader agree exactly.
         const float d = 0.25f + 0.01f * float(ib % 8);
         const float dmin = 0.05f * float(ib % 4);
@@ -107,19 +110,27 @@ int run_case(const char* name, int64_t n_blocks, uint32_t seed) {
         b[0] = uint8_t(hd & 0xFF); b[1] = uint8_t(hd >> 8);
         b[2] = uint8_t(hdm & 0xFF); b[3] = uint8_t(hdm >> 8);
         for (int i = 0; i < 12; ++i) b[4 + i] = uint8_t(byte_d(rng));
-        for (int i = 0; i < 128; ++i) b[16 + i] = uint8_t(byte_d(rng));
+        // The layouts DIFFER: Q4_K is dm(4)+scales(12)+qs(128) = 144 B, so qs starts at byte 16.  Q5_K inserts
+        // a 32-byte qh plane, so qs starts at byte 48 and qh at 16.  Writing both at 16 would leave Q5_K's qh
+        // zeroed and its qs overlapping — the reference and the shader would then agree on garbage.
+        if (type == 13) {
+            for (int i = 0; i < 32; ++i) b[16 + i] = uint8_t(byte_d(rng));    // qh
+            for (int i = 0; i < 128; ++i) b[48 + i] = uint8_t(byte_d(rng));   // qs
+        } else {
+            for (int i = 0; i < 128; ++i) b[16 + i] = uint8_t(byte_d(rng));   // qs
+        }
     }
 
     vk::Arena& arena = vk::Arena::instance();
     // X must be the WRAPPED arena pointer: the launcher resolves arguments through
     // strata_vk_compat::off(), which only understands arena offsets.
-    const uint64_t s_src = (uint64_t) n_blocks * BLOCK_BYTES, s_dst = (uint64_t) n * 4;
+    const uint64_t s_src = (uint64_t) n_blocks * (uint64_t) bbytes, s_dst = (uint64_t) n * 4;
     const uint64_t dsrc = arena.alloc(s_src), ddst = arena.alloc(s_dst);
     vk::copy_h2d((void*)(uintptr_t) dsrc, blob.data(), s_src, (void*) nullptr);
     // Poison the output: an unwritten weight must not pass by coincidence.
     vk::fill_d((void*)(uintptr_t) ddst, 0xFE, s_dst, (void*) nullptr);
 
-    kernels::iq_dequant_f16(12, (const void*) strata_vk_compat::wrap((vk::DevicePtr) dsrc), n,
+    kernels::iq_dequant_f16(type, (const void*) strata_vk_compat::wrap((vk::DevicePtr) dsrc), n,
                             (uint16_t*) strata_vk_compat::wrap((vk::DevicePtr) ddst), (void*) nullptr, nullptr);
 
     std::vector<uint32_t> got((size_t) n, 0u);
@@ -129,9 +140,41 @@ int run_case(const char* name, int64_t n_blocks, uint32_t seed) {
     size_t first_at = 0;
     bool seen = false;
     for (int64_t ib = 0; ib < n_blocks; ++ib) {
-        const uint8_t* b = blob.data() + (size_t) ib * BLOCK_BYTES;
+        // bbytes, not BLOCK_BYTES: Q5_K's block is 176 bytes, so reading at 144 would stride into the middle
+        // of the next block and read its dm from arbitrary bytes.
+        const uint8_t* b = blob.data() + (size_t) ib * (size_t) bbytes;
         const float dall = f16_to_f32(uint16_t(b[0] | (b[1] << 8)));
         const float dmin = f16_to_f32(uint16_t(b[2] | (b[3] << 8)));
+        if (type == 13) {
+            // Q5_K: the loop strides twice per thread and the FIFTH bit comes from the qh plane at byte 16.
+            const uint8_t* qh = b + 16;
+            const uint8_t* qs = b + 48;
+            for (int t2 = 0; t2 < 64; ++t2) {
+                const int il = t2 / 16, ir = t2 % 16, is = 2 * il;
+                uint8_t sc1, m1, sc2, m2;
+                ref_get_scale_min_k4(is + 0, b + 4, sc1, m1);
+                ref_get_scale_min_k4(is + 1, b + 4, sc2, m2);
+                const float d1 = dall * float(sc1), m1f = dmin * float(m1);
+                const float d2 = dall * float(sc2), m2f = dmin * float(m2);
+                const int hm = 1 << (2 * il);
+                for (int l = 0; l < 2; ++l) {
+                    const uint8_t ql0 = qs[32 * il + 2 * ir + l];
+                    const uint8_t qh0 = qh[2 * ir];
+                    const int lo5 = (ql0 & 0xF) + ((qh0 & hm) ? 16 : 0);
+                    const int hi5 = ((ql0 >> 4) & 0xF) + ((qh0 & (hm << 1)) ? 16 : 0);
+                    const int oi = 64 * il + 2 * ir + l;
+                    const uint16_t wlo = ref_f16(d1 * float(lo5) - m1f);
+                    const uint16_t whi = ref_f16(d2 * float(hi5) - m2f);
+                    const uint16_t glo = (uint16_t) (got[(size_t) ib * QK_K + oi] & 0xFFFFu);
+                    const uint16_t ghi = (uint16_t) (got[(size_t) ib * QK_K + oi + 32] & 0xFFFFu);
+                    if (glo != wlo || ghi != whi) {
+                        if (!seen) { first_at = (size_t) (ib * QK_K + oi); seen = true; }
+                        ++bad;
+                    }
+                }
+            }
+            continue;
+        }
         for (int tid = 0; tid < 32; ++tid) {
             const int il = tid / 8, ir = tid % 8, is = 2 * il;
             uint8_t sc1, m1, sc2, m2;
@@ -235,6 +278,11 @@ int main() {
     bad += run_case("iq_dequant_f16 Q4_K (8 blocks)", 8, 23);
     // Many blocks: the grid runs well past one wave.
     bad += run_case("iq_dequant_f16 Q4_K (256 blocks)", 256, 37);
+    // Q5_K (type 13): the second type Qwen4-35B-A3B's UD-Q4_K_M uses.  Its FIFTH bit lives in a separate qh
+    // plane and the loop strides twice per thread, so both are exercised here.
+    bad += run_case("iq_dequant_f16 Q5_K (1 block)", 1, 53, 13);
+    bad += run_case("iq_dequant_f16 Q5_K (8 blocks)", 8, 67, 13);
+    bad += run_case("iq_dequant_f16 Q5_K (256 blocks)", 256, 79, 13);
 
     std::printf("pack_iq_dequant_vk_parity %s\n", bad ? "FAIL" : "PASS");
     return bad ? 1 : 0;

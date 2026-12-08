@@ -27,7 +27,12 @@ const vk::Kernel& pl_iq_dequant() {
 }
 
 // The types this build decodes.  Q4_K only for now; the rest are recorded so the refusal names what is missing.
-bool type_ported(int t) { return t == 12; }
+// Q4_K (12) and Q5_K (13): the two types Qwen4-35B-A3B's UD-Q4_K_M uses for its experts.  IQ4_XS (23) and
+// Q6_K (14) are still unported and refuse by name.
+bool type_ported(int t) { return t == 12 || t == 13; }
+
+// The block size in bytes: Q4_K is 144, Q5_K is 176 (dm@0 + scales@12 + qh@32 + qs@128).
+int64_t block_bytes(int t) { return t == 13 ? 176 : 144; }
 }  // namespace
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale) {
@@ -53,7 +58,7 @@ void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stre
 
     const uint64_t bufs[3] = {so, do_, sco};
     // SRC holds 144 bytes per super-block for Q4_K; DST is one uint per weight.
-    const uint64_t sizes[3] = {(uint64_t) n_blocks * 144, (uint64_t) n * 4, has_scale ? 4 : 4};
+    const uint64_t sizes[3] = {(uint64_t) n_blocks * (uint64_t) block_bytes(t), (uint64_t) n * 4, has_scale ? 4 : 4};
 
     const uint32_t pc[3] = {(uint32_t) t, (uint32_t) n_blocks, has_scale ? 1u : 0u};
     // Writes DST only.

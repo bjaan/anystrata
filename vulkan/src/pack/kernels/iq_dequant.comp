@@ -97,7 +97,25 @@ float f16_to_f32(uint h) {
 // A half stored in a uint: the low 16 bits hold the f16 image.
 void store_half(uint idx, float v) { bd.v[idx] = f16_bits(v); }
 
-// get_scale_min_k4 (kernels.cu:2300): the 6-bit-scale / 4-bit-min decode.  Indices 4..7 straddle two bytes,
+// Q5_K's two nibble readers.  The low nibble is ql & 0xF; the high nibble is ql >> 4.  Either way the FIFTH
+// bit comes from the qh plane and adds 16 when its mask bit is set (kernels.cu:2343-2347).
+float code_lo(uint base, int ql_byte, int qh_byte, int mask) {
+    const uint wl = bs.v[base + 12u + uint(ql_byte / 4)];
+    const uint lb = (wl >> (8u * uint(ql_byte % 4))) & 0xFFu;
+    const uint wh = bs.v[base + 4u + uint(qh_byte / 4)];
+    const uint hb = (wh >> (8u * uint(qh_byte % 4))) & 0xFFu;
+    return float((int(lb) & 0xF) + (((hb & uint(mask)) != 0u) ? 16 : 0));
+}
+
+float code_hi(uint base, int ql_byte, int qh_byte, int mask) {
+    const uint wl = bs.v[base + 12u + uint(ql_byte / 4)];
+    const uint lb = (wl >> (8u * uint(ql_byte % 4))) & 0xFFu;
+    const uint wh = bs.v[base + 4u + uint(qh_byte / 4)];
+    const uint hb = (wh >> (8u * uint(qh_byte % 4))) & 0xFFu;
+    return float((int(lb) >> 4) + (((hb & uint(mask)) != 0u) ? 16 : 0));
+}
+
+// get_scale_min_k4 (kernels.cu:2300): the 6-bit-scale / 4-bit-min decode.  Indices 4..7 straddle two bytes,// get_scale_min_k4 (kernels.cu:2300): the 6-bit-scale / 4-bit-min decode.  Indices 4..7 straddle two bytes,
 // which is the part most easily got wrong.
 // scales[12] as bytes, read out of the three words that hold them (scales@4 => words 1..3).
 int scale_byte(uvec4 w, int i) {
@@ -156,8 +174,44 @@ void main() {
             store_half(ibs * 256u + uint(64 * il + 4 * ir + l), d1 * lo - m1);
             store_half(ibs * 256u + uint(64 * il + 4 * ir + l + 32), d2 * hi - m2);
         }
+    } else if (pc.ty == 13u) {
+        // --- Q5_K: kernels.cu:2328.  block_q5_K is 176 bytes = dm@0(4) + scales@4(12) + qh@16(32) +
+        // qs@48(128) = 44 words.  The FIFTH bit lives in a separate qh plane, and the loop strides TWICE per
+        // thread (tt = tid; tt < 64; tt += 32), so il = tt/16 spans 0..3 and ir = tt%16 spans 0..15.
+        const uint q5_base = ibs * 44u;
+        for (int it = 0; it < 2; ++it) {
+            const int tt = tid + 32 * it;
+            const int il = tt / 16, ir = tt % 16, is = 2 * il;
+
+            const uint dmw5 = bs.v[q5_base];
+            const float dall = f16_to_f32(dmw5 & 0xFFFFu);
+            const float dmin = f16_to_f32(dmw5 >> 16u);
+            const uvec4 sc_words = uvec4(bs.v[q5_base + 1u], bs.v[q5_base + 2u], bs.v[q5_base + 3u], 0u);
+
+            int d1i, m1i, d2i, m2i;
+            get_scale_min_k4(is + 0, sc_words, d1i, m1i);
+            get_scale_min_k4(is + 1, sc_words, d2i, m2i);
+            const float d1 = dall * float(d1i), m1 = dmin * float(m1i);
+            const float d2 = dall * float(d2i), m2 = dmin * float(m2i);
+
+            // ql@48 (words 12..43) and qh@16 (words 4..11).
+            const int ql_off = 32 * il + 2 * ir;      // byte offset into qs
+            const int qh_off = 2 * ir;                // byte offset into qh
+            // The 5th bit's mask: bit 2*il for the low nibbles, shifted once for the high ones.
+            int hm = 1 << (2 * il);
+
+            const float c0 = code_lo(q5_base, ql_off, qh_off, hm);
+            const float c1 = code_lo(q5_base, ql_off + 1, qh_off, hm);
+            hm <<= 1;
+            const uint out_base = ibs * 256u + uint(64 * il + 2 * ir);
+            store_half(out_base + 0u, d1 * c0 - m1);
+            store_half(out_base + 1u, d1 * c1 - m1);
+            // The high nibbles use the SAME bytes with the mask shifted once (hm <<= 1 above).
+            store_half(out_base + 32u, d2 * code_hi(q5_base, ql_off, qh_off, hm) - m2);
+            store_half(out_base + 33u, d2 * code_hi(q5_base, ql_off + 1, qh_off, hm) - m2);
+        }
     } else {
-        // The other three types are NOT ported yet.  Refuse by name rather than decode wrong: the port's law
+        // The other types are NOT ported yet.  Refuse by name rather than decode wrong: the port's law
         // is that an unported path says so loudly instead of answering with a wrong kernel.
         if (tid == 0) bd.v[ibs * 256u] = 0xDEADBEEFu;   // a marker the test can see; the launcher refuses first
     }
