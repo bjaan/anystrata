@@ -815,13 +815,16 @@ target_link_libraries(strata_vk_kernel_gdn PUBLIC strata_vk_runtime strata_vk_co
 # is generated for it.
 add_library(strata_vk_stubs STATIC src/engine/missing.cpp src/engine/host_qsa.cpp
           src/pack/qsa_prompt_attn_fallback.cpp src/pack/qsa_select_fallback.cpp
-          src/pack/native_ple_postops_vk.cpp src/engine/stubs_gen.cpp)
+          src/pack/native_ple_postops_vk.cpp src/pack/ple_block_vk.cpp
+          src/engine/stubs_gen.cpp)
 target_include_directories(strata_vk_stubs PUBLIC
   ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/vulkan_compat
   ${STRATA_VK_GGML_DIR}/src)   # missing.cpp's byte tables include ggml-common.h (block_* structs)
 # native_ple_postops_vk.cpp CALLS ple_op, which lives in strata_vk_kernel_ple_ops — a launcher that calls
 # another ported kernel needs it on the link (the rule qsa_indexer_append learned).
-target_link_libraries(strata_vk_stubs PUBLIC strata_vk_runtime strata_vk_kernel_ple_ops)
+# ple_block_vk.cpp CALLS ple_op and the two quantize/GEMV launchers, so both libraries must be on the link.
+target_link_libraries(strata_vk_stubs PUBLIC strata_vk_runtime strata_vk_kernel_ple_ops
+          strata_vk_kernel_s2_gemv_q8)
 
 # ---- probe: asserts the device's Vulkan surface the port needs (dp4a executes, subgroups force to 32),
 # and prints the device line the engine logs at start. Its two modules come from spirv-as: this distro's
