@@ -1,0 +1,179 @@
+// vulkan/src/pack/kernels/gr_write_norm_rs.comp — strata::prefill::gr_write_norm_rs: the block output folded
+// into the residual stream AND the next half's norm, in ONE pass over R.
+//
+// The source comment at :168 says what this fuses and why it is bit-identical: "gr_write_kernel for one row
+// (t, c), then gr_norm_rs_kernel's reduction over it with the next half's norm weights - the same
+// thread-to-element mapping (256 threads, stride 256) and block_sum, so rs and the BF16 image are the same
+// bits, and R is not read back".  All three pieces are already ported individually (gr_write, gr_norm_rs), so
+// this is their fusion — but the FUSION is the point: R is written once and never re-read.
+//
+// Line-by-line translation of kernels.cu:172 gr_write_norm_rs_kernel with its launcher at :2421:
+//
+//   const int64_t row = blockIdx.x;      // t * HC + c
+//   const int64_t t = row / HC;  const int c = row % HC;
+//   float* r = R + row * N;              // N = 2560, hardcoded
+//       -> ONE BLOCK PER ROW, 256 threads striding over N.  The grid is T*HC.
+//   const int64_t xo = t * ldx + c * N;
+//       -> THE IMAGE'S ROW: token (row/HC) at runtime stride `ldx`, then stream c*N.  Same as gr_norm_rs —
+//          NOT `row`, and not N as the stride.  The launcher defaults ldx to D when the caller passes 0.
+//   const float sc = 2.0f * sigm(inj[t*inj_ld + c] / (float) HC);
+//       -> gr_write's gate: 2*sigmoid over the per-(token,stream) injection, divided by HC.  inj_ld is a
+//          RUNTIME parameter (both callers pass HC = 4), not D.
+//   for (d = tid; d < N; d += 256, ++k) { x = fmaf(bo[t*N+d], sc, r[d]); r[d] = x; v[k] = x; ss += x*x; }
+//       -> THE FMA ONTO THE EXISTING VALUE, written back immediately, and the value KEPT IN A REGISTER (v[k])
+//          so the second pass does not re-read R.  GRW_PER = (N+255)/256 = 10 registers per thread.
+//       -> ss accumulates in the SAME strided order, which is what makes block_sum's fold match.
+//   rs = rsqrtf(block_sum(ss, sh) / N + eps);  if (tid == 0) rs_out[row] = rs;
+//       -> only thread 0 writes the scale; a port writing from every thread races on rs_out[row].
+//   for (...) { x = v[k] * rs * w[c*N+d]; ... }
+//       -> the normalisation MULTIPLICATION ORDER: v, then rs, then w — matching gr_norm's "bit for bit".
+//   xn16[xo+d] = f16img ? bf_to_hf_conv(h) : h;   if (xn16_lo) xn16_lo[xo+d] = bf_lo(x, h);
+//       -> TWO image formats; the residual uses h, the UNCONVERTED image, even when f16img stored a converted
+//          one.  That asymmetry is CUDA's and is reproduced, as in gr_norm and gr_norm_rs.
+//
+// N = 2560 and HC = 4 are Flash-Next's constants (kernels.cu:22); Qwen4-35B-A3B differs, so this does not fit
+// that model — recorded here rather than retuned silently.
+#version 450
+
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+layout(local_size_x = 256) in;   // the CUDA launcher's fixed block size (kernels.cu:2423)
+
+layout(std430, binding = 0) buffer R { float v[]; } br;      // [T*HC][N] residual: READ and WRITTEN
+layout(std430, binding = 1) readonly buffer BO { float v[]; } bbo;   // [T][N] the block output
+layout(std430, binding = 2) readonly buffer INJ { float v[]; } bin;  // [T][inj_ld] per-(token,stream) gates
+layout(std430, binding = 3) readonly buffer W { float v[]; } bw;     // [HC][N] the NEXT half's norm weights
+layout(std430, binding = 4) buffer RS { float v[]; } brs;            // [T*HC] one scale per row
+layout(std430, binding = 5) buffer XN16 { uint v[]; } bh;            // images at token stride ldx
+layout(std430, binding = 6) buffer XN16LO { uint v[]; } blo;         // residual (X when unused)
+
+// block_sum's per-warp partials.  File scope: GLSL forbids `shared` in a nested scope.
+shared float part[8];   // 256 threads / 32 = 8 warps
+
+layout(push_constant) uniform PC {
+    uint N;         // columns per row (the launcher passes 2560, as CUDA's constant)
+    uint HC;        // hyper-connection streams (4)
+    uint inj_ld;    // `inj`'s row stride — a runtime parameter, not necessarily D
+    uint ldx;       // the IMAGE's token stride (the launcher defaults it to D when 0)
+    uint eps_bits;  // eps, passed as bits so the shader sees exactly what CUDA does
+    uint f16img;    // store an FP16 image (converted) rather than BF16
+    uint has_lo;    // whether binding 6 holds real output
+} pc;
+
+// GRW_PER = (N + 255)/256: the values this thread keeps in registers between the two passes.  N is a push
+// constant, so the bound is computed rather than a compile-time constant — GLSL requires a fixed array size,
+// so 10 covers N up to 2560 and the loop bound guards it.
+#define GRW_MAX 10
+
+// warp_sum (:25): the xor tree 16,8,4,2,1.  The engine forces subgroup size 32.
+float warp_sum(float v) {
+    for (int o = 16; o > 0; o >>= 1) v += subgroupShuffleXor(v, o);
+    return v;
+}
+
+// block_sum (:87): warp_sum, then the per-warp partials walked IN ORDER by warp 0.
+float block_sum(float v) {
+    const uint lane = gl_LocalInvocationID.x & 31u;
+    const uint w = gl_LocalInvocationID.x >> 5u;
+    v = warp_sum(v);
+    barrier();
+    if (lane == 0u) part[w] = v;
+    barrier();
+    const uint nw = (256u + 31u) >> 5u;
+    float t = (gl_LocalInvocationID.x < nw) ? part[gl_LocalInvocationID.x] : 0.0f;
+    if (w == 0u) t = warp_sum(t);
+    if (gl_LocalInvocationID.x == 0u) part[0] = t;
+    barrier();
+    return part[0];
+}
+
+// sigm (:43): CUDA's FAST intrinsic __expf.  GLSL has no fast-exp and exp() is accurate.
+float sigm(float x) { return 1.0 / (1.0 + exp(-x)); }
+
+// bf() (:35): round-to-nearest-even on the truncated high half.
+uint bf_bits(float f) {
+    uint u = floatBitsToUint(f);
+    u += 0x7FFFu + ((u >> 16u) & 1u);
+    return (u >> 16u) & 0xFFFFu;
+}
+
+float bf_to_f32(uint h) { return uintBitsToFloat(h << 16u); }
+
+// f32 -> f16 bits, RNE.  A NaN is exponent-field 0xFF with a nonzero mantissa (0x7E00); anything past the
+// range overflows to infinity (0x7C00).
+uint f16_bits(float f) {
+    const uint b = floatBitsToUint(f);
+    const uint sign = (b >> 16u) & 0x8000u;
+    int exp = int((b >> 23u) & 0xFFu) - 127 + 15;
+    uint man = b & 0x7FFFFFu;
+    if (((b >> 23u) & 0xFFu) == 0xFFu && man != 0u) return sign | 0x7E00u;
+    if (exp >= 31) return sign | 0x7C00u;
+    if (exp <= 0) {
+        man |= 0x800000u;
+        const uint sh = uint(1 - exp) + 13u;
+        uint h = (sh >= 32u) ? 0u : (man >> sh);
+        const uint rem = (sh >= 32u) ? 0u : (man & ((1u << sh) - 1u));
+        if (sh < 32u && (rem > (1u << (sh - 1u)) || (rem == (1u << (sh - 1u)) && (h & 1u) != 0u))) h++;
+        return sign | h;
+    }
+    uint hman = man >> 13u;
+    const uint rem = man & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hman & 1u) != 0u)) {
+        hman++;
+        if (hman == 0x400u) { hman = 0u; exp++; if (exp >= 31) return sign | 0x7C00u; }
+    }
+    return sign | (uint(exp) << 10u) | hman;
+}
+
+// bf_to_hf_conv (:72): the BF16 image as an FP16 one, clamping to +-65504 but leaving infinities alone —
+// `!isinf(f)` is explicit in CUDA, so an infinity stays an infinity rather than becoming 65504.
+uint bf_to_hf_conv(uint b) {
+    const float f = bf_to_f32(b);
+    if (f > 65504.0 && !isinf(f)) return f16_bits(65504.0);
+    if (f < -65504.0 && !isinf(f)) return f16_bits(-65504.0);
+    return f16_bits(f);
+}
+
+void main() {
+    const uint row = gl_WorkGroupID.x;              // t * HC + c
+    const uint t = row / pc.HC;
+    const uint c = row % pc.HC;
+    const uint base = row * pc.N;
+    // THE IMAGE'S ROW: token at stride ldx, then stream c*N.  NOT `row`, and not N as the stride.
+    const uint xo = t * pc.ldx + c * pc.N;
+    const float eps = uintBitsToFloat(pc.eps_bits);
+
+    // gr_write's gate: 2*sigmoid over the per-(token,stream) injection, divided by HC.
+    const float sc = 2.0 * sigm(bin.v[t * pc.inj_ld + c] / float(pc.HC));
+
+    // Pass 1: the FMA onto the EXISTING value, written back, and KEPT IN A REGISTER so pass 2 does not
+    // re-read R.  ss accumulates in the same strided order, which is what makes block_sum's fold match.
+    float v[GRW_MAX];
+    float ss = 0.0;
+    int k = 0;
+    for (uint d = gl_LocalInvocationID.x; d < pc.N; d += 256u) {
+        const float x = fma(bbo.v[t * pc.N + d], sc, br.v[base + d]);
+        br.v[base + d] = x;
+        if (k < GRW_MAX) v[k] = x;
+        ss += x * x;
+        ++k;
+    }
+
+    const float rs = inversesqrt(block_sum(ss) / float(pc.N) + eps);
+    // Only thread 0 writes the scale: a port writing from every thread races on rs_out[row].
+    if (gl_LocalInvocationID.x == 0u) brs.v[row] = rs;
+
+    // Pass 2: the normalisation, in gr_norm's order — v, then rs, then w.
+    k = 0;
+    for (uint d = gl_LocalInvocationID.x; d < pc.N; d += 256u) {
+        if (k < GRW_MAX) {
+            const float x = v[k] * rs * bw.v[c * pc.N + d];
+            const uint h = bf_bits(x);
+            bh.v[xo + d] = (pc.f16img != 0u) ? bf_to_hf_conv(h) : h;
+            // The residual uses h — the UNCONVERTED image — even when f16img stored a converted one.
+            if (pc.has_lo != 0u) blo.v[xo + d] = bf_bits(x - bf_to_f32(h));
+        }
+        ++k;
+    }
+}

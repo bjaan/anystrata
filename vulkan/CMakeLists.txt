@@ -380,6 +380,10 @@ strata_vk_kernel(gr_norm_rs SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels
 strata_vk_kernel(swiglu_interleaved SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP swiglu_interleaved.comp LAUNCHER src/pack/kernels/swiglu_interleaved_vk.cpp)
 strata_vk_kernel(kv_append SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP kv_append.comp LAUNCHER src/pack/kernels/kv_append_vk.cpp)
 strata_vk_kernel(gr_mix_r SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_mix_r.comp LAUNCHER src/pack/kernels/gr_mix_r_vk.cpp)
+strata_vk_kernel(gr_write_norm_rs SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_write_norm_rs.comp LAUNCHER src/pack/kernels/gr_write_norm_rs_vk.cpp)
+# Phase 7.1: gr_write_norm_rs (kernels.cu:172) — gr_write AND gr_norm_rs fused into ONE pass over R: the FMA
+# lands on the existing value, which is KEPT IN A REGISTER so pass 2 never re-reads R.  Same thread mapping and
+# block_sum as the two individual kernels, so rs and the image are the same bits (:168).
 # Phase 7.1: gr_mix_r (kernels.cu:146) — gr_mix's sibling, REDOING the normalisation itself rather than reading
 # a stored xn: x = R[j] * rs[t*HC+c] * w[c*N+d], "bit for bit" per :156.  The multiplication ORDER is the
 # contract; folding rs and w together would diverge in the last bits.
@@ -1193,7 +1197,8 @@ set(VK_PACK_PORTED_KERNELS
   strata_vk_kernel_route
   strata_vk_kernel_swiglu_interleaved
   strata_vk_kernel_kv_append
-  strata_vk_kernel_gr_mix_r)
+  strata_vk_kernel_gr_mix_r
+  strata_vk_kernel_gr_write_norm_rs)
 target_link_libraries(anystrata-pack-vk PRIVATE
   ${VK_PACK_PORTED_KERNELS}
   strata_vk_pack_gemm
@@ -1539,6 +1544,14 @@ add_executable(pack_gr_mix_r_vk_parity src/tests/pack_gr_mix_r_vk_parity.cpp)
 target_include_directories(pack_gr_mix_r_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(pack_gr_mix_r_vk_parity PRIVATE strata_vk_kernel_gr_mix_r strata_vk_runtime strata_vk_compat)
 add_test(NAME pack_gr_mix_r_vk_parity COMMAND pack_gr_mix_r_vk_parity)
+
+# Phase 7.1: gr_write_norm_rs — R starts NON-ZERO because the update is an FMA onto the EXISTING value; a
+# zeroed buffer would hide whether the port accumulates or assigns.  Both runtime strides (inj_ld, ldx) are
+# exercised away from their obvious values, and R's final contents are checked to catch a missing write-back.
+add_executable(pack_gr_write_norm_rs_vk_parity src/tests/pack_gr_write_norm_rs_vk_parity.cpp)
+target_include_directories(pack_gr_write_norm_rs_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(pack_gr_write_norm_rs_vk_parity PRIVATE strata_vk_kernel_gr_write_norm_rs strata_vk_runtime strata_vk_compat)
+add_test(NAME pack_gr_write_norm_rs_vk_parity COMMAND pack_gr_write_norm_rs_vk_parity)
 
 add_executable(ik2_conv4_vk_parity src/tests/ik2_conv4_vk_parity.cpp)
 target_include_directories(ik2_conv4_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
