@@ -18,6 +18,7 @@
 // S = 128, HK = 16, HV = 48, C = 10240 are Flash-Next's constants (kernels.cu:23); Qwen4-35B-A3B differs, so
 // this does not fit that model's width.  Ported verbatim rather than retuned — see the .comp header.
 #include "strata/prefill/kernels.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/vulkan_runtime.hpp"
 #include "strata/vulkan_compat/strata_vk.h"
 
@@ -42,6 +43,8 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
     (void) stream;
     // CUDA's constants, not parameters: kernels.cu:23 declares S=128, HK=16, HV=48, C=10240.
     constexpr uint32_t S = 128, HK = 16, HV = 48, C = 10240;
+    // Tied to the compiled geometry: a change there must break this build.
+    static_assert(S == strata::core::kCompiledGeometry.ssm_state_size && HK == strata::core::kCompiledGeometry.ssm_k_heads && HV == strata::core::kCompiledGeometry.ssm_v_heads && C == strata::core::kCompiledGeometry.ssm_conv_channels, "this launcher is compiled for core/geometry.hpp");
     constexpr uint32_t CB = 32, RG = 4;             // kernels.cu:423, :484
     constexpr uint32_t NCB = S / CB;                // 4
     constexpr uint32_t RPG = S / RG;                // 32

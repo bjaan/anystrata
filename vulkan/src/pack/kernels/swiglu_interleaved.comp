@@ -34,7 +34,13 @@ layout(local_size_x = 256) in;   // the CUDA launcher's fixed block size (blocks
 layout(std430, binding = 0) readonly buffer GU { float v[]; } bg;    // [n][1280]: gate at 2k, up at 2k+1
 layout(std430, binding = 1) buffer H16 { uint v[]; } bh;             // f16 images, low 16 bits
 
-layout(push_constant) uniform PC { uint n; } pc;   // ROWS; the kernel covers n*640 elements
+// n_ff is a PUSH CONSTANT, not a literal: CUDA hardcodes 640 (Flash-Next's expert_feed_forward_length) but
+// Qwen4-35B-A3B uses 512.  The interleaved layout makes this kernel MORE geometry-sensitive than swiglu_pair:
+// the row stride is 2*n_ff, so both the guard and the gate/up offsets derive from it.
+layout(push_constant) uniform PC {
+    uint n;      // ROWS
+    uint n_ff;   // the FFN width: guard n*n_ff, row stride 2*n_ff
+} pc;
 
 // f32 -> f16 bits, round-to-nearest-even.  A NaN is exponent-field 0xFF with a nonzero mantissa and
 // becomes 0x7E00; anything past the range overflows to infinity (0x7C00).  Testing "man != 0" alone would
@@ -74,13 +80,15 @@ uint hf_sat_bits(float f) {
 
 void main() {
     const uint i = gl_GlobalInvocationID.x;
-    if (i >= pc.n * 640u) return;
-    const uint r = i / 640u;   // row
-    const uint k = i % 640u;   // pair index within the row
+    if (i >= pc.n * pc.n_ff) return;
+    const uint r = i / pc.n_ff;   // row
+    const uint k = i % pc.n_ff;   // pair index within the row
 
     // THE INTERLEAVE: gate at 2k, up at 2k+1 — not two halves of the row.
-    const float g = bg.v[r * 1280u + 2u * k];
-    const float u = bg.v[r * 1280u + 2u * k + 1u];
+    // THE INTERLEAVE: the row is 2*n_ff wide, gate at 2k and up at 2k+1.
+    const uint row_base = r * 2u * pc.n_ff;
+    const float g = bg.v[row_base + 2u * k];
+    const float u = bg.v[row_base + 2u * k + 1u];
 
     // SiLU(gate) * up, written as the CUDA source writes it: g / (1 + exp(-g)).
     bh.v[i] = hf_sat_bits(g / (1.0 + exp(-g)) * u);

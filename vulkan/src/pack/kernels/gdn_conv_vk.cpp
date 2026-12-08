@@ -14,6 +14,7 @@
 // C = 10240 and S = 128 are Flash-Next's constants (kernels.cu:23); Qwen4-35B-A3B uses different ones,
 // so this does not fit that model's width.  Ported verbatim rather than retuned — see the .comp header.
 #include "strata/prefill/kernels.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/vulkan_runtime.hpp"
 #include "strata/vulkan_compat/strata_vk.h"
 
@@ -36,6 +37,8 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
     (void) stream;
     // CUDA's constants, not parameters: kernels.cu:23 declares C = 10240 and S = 128.
     constexpr uint32_t C = 10240, S = 128;
+    // Tied to the compiled geometry: a change there must break this build.
+    static_assert(C == strata::core::kCompiledGeometry.ssm_conv_channels && S == strata::core::kCompiledGeometry.ssm_state_size, "this launcher is compiled for core/geometry.hpp");
 
     const uint64_t ho = strata_vk_compat::off(history), qo = strata_vk_compat::off(qkv);
     const uint64_t wo = strata_vk_compat::off(conv_w), hho = strata_vk_compat::off(h);

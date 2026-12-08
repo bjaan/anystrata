@@ -5,6 +5,7 @@
 // expert_feed_forward_length, hardcoded in CUDA; Qwen4-35B-A3B uses 512 and this kernel does not fit
 // that width.  Ported verbatim rather than retuned: see the .comp header.
 #include "strata/prefill/kernels.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/vulkan_runtime.hpp"
 #include "strata/vulkan_compat/strata_vk.h"
 
@@ -16,7 +17,7 @@ namespace {
 
 const vk::Kernel& pl_swiglu_pair() {
     static const vk::Kernel k =
-        vk::kernel_load("swiglu_pair", swiglu_pair_spv, swiglu_pair_spv_len, 3, 8, 256, false);
+        vk::kernel_load("swiglu_pair", swiglu_pair_spv, swiglu_pair_spv_len, 3, 12, 256, false);
     return k;
 }
 }  // namespace
@@ -30,7 +31,13 @@ void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void*
     // H is bound as uints: one uint per element, the f16 image in its low 16 bits.
     const uint64_t sizes[3] = {(uint64_t) total * 4, (uint64_t) total * 4, (uint64_t) total * 4};
     const uint32_t groups = (uint32_t) ((total + 255) / 256);
-    const uint32_t pc[1] = {(uint32_t) n};
+    // n_ff is CUDA's hardcoded 640 (Flash-Next's expert_feed_forward_length); Qwen4-35B-A3B uses 512.  It is
+    // passed rather than left in the shader so one build can serve either model.
+    constexpr uint32_t N_FF = 640;
+    // Tied to the compiled geometry: a change there must break this build.
+    static_assert(N_FF == strata::core::kCompiledGeometry.n_ff,
+                  "this launcher is compiled for core/geometry.hpp");
+    const uint32_t pc[2] = {(uint32_t) n, N_FF};
     vk::kernel_launch_sized_rw(pl_swiglu_pair(), groups, bufs, sizes, 1u << 2, 3, pc);   // writes H only
 }
 

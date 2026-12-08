@@ -8,6 +8,7 @@
 // eps travels as BITS (eps_bits) so the shader sees exactly the float CUDA passes; a double->float
 // conversion on either side could differ in the last bit and shift every normalised value.
 #include "strata/prefill/kernels.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/vulkan_runtime.hpp"
 #include "strata/vulkan_compat/strata_vk.h"
 
@@ -31,6 +32,9 @@ void gr_norm(const float* R, const float* w_norm, float eps, float* xn, uint16_t
     (void) stream;
     // CUDA's constants, not parameters: kernels.cu:22 declares N = 2560 and HC = 4.
     constexpr uint32_t N = 2560, HC = 4;
+    // Tied to the compiled geometry the way 11 CUDA files do: a change there must break
+    // this build rather than leave the kernel computing the wrong extent.
+    static_assert(N == strata::core::kCompiledGeometry.n_embd && HC == strata::core::kCompiledGeometry.hc, "this launcher is compiled for core/geometry.hpp");
     const int64_t rows = T * HC;
 
     const uint64_t ro = strata_vk_compat::off(R), wo = strata_vk_compat::off(w_norm);

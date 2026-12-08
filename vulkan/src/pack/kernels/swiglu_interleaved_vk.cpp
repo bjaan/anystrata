@@ -8,6 +8,7 @@
 // The input is ONE interleaved buffer [n][1280] — gate at 2k, up at 2k+1 — where swiglu_pair takes two
 // separate [n][640] buffers.  That layout difference is the whole reason this kernel exists alongside it.
 #include "strata/prefill/kernels.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/vulkan_runtime.hpp"
 #include "strata/vulkan_compat/strata_vk.h"
 
@@ -19,7 +20,7 @@ namespace {
 
 const vk::Kernel& pl_swiglu_interleaved() {
     static const vk::Kernel k =
-        vk::kernel_load("swiglu_interleaved", swiglu_interleaved_spv, swiglu_interleaved_spv_len, 2, 4, 256, false);
+        vk::kernel_load("swiglu_interleaved", swiglu_interleaved_spv, swiglu_interleaved_spv_len, 2, 12, 256, false);
     return k;
 }
 }  // namespace
@@ -33,7 +34,13 @@ void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream)
     // GU is [n][1280] floats; H16 is bound as uints: one uint per element, the image in its low 16 bits.
     const uint64_t sizes[2] = {(uint64_t) n * 1280 * 4, (uint64_t) total * 4};
     const uint32_t groups = (uint32_t) ((total + 255) / 256);
-    const uint32_t pc[1] = {(uint32_t) n};
+    // n_ff is CUDA's hardcoded 640 (Flash-Next's expert_feed_forward_length); Qwen4-35B-A3B uses 512.  The
+    // interleaved layout needs it for BOTH the guard (n*n_ff) and the row stride (2*n_ff).
+    constexpr uint32_t N_FF = 640;
+    // Tied to the compiled geometry: a change there must break this build.
+    static_assert(N_FF == strata::core::kCompiledGeometry.n_ff,
+                  "this launcher is compiled for core/geometry.hpp");
+    const uint32_t pc[2] = {(uint32_t) n, N_FF};
     vk::kernel_launch_sized_rw(pl_swiglu_interleaved(), groups, bufs, sizes, 1u << 1, 2, pc);   // writes H16 only
 }
 

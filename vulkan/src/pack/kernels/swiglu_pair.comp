@@ -29,7 +29,13 @@ layout(std430, binding = 0) readonly buffer G { float v[]; } bg;    // gate
 layout(std430, binding = 1) readonly buffer U { float v[]; } bu;    // up
 layout(std430, binding = 2) buffer H { uint v[]; } bh;              // f16 images, low 16 bits
 
-layout(push_constant) uniform PC { uint n; } pc;   // ROWS; the kernel covers n*640 elements
+// n_ff is a PUSH CONSTANT, not a literal: CUDA hardcodes 640 (Flash-Next's expert_feed_forward_length) but
+// Qwen4-35B-A3B uses 512, and a literal here would silently compute the wrong extent for it.  Every other
+// kernel in this port already takes its geometry this way; these two were the outliers.
+layout(push_constant) uniform PC {
+    uint n;      // ROWS
+    uint n_ff;   // the FFN width: the guard and the row stride both derive from it
+} pc;
 
 // f32 -> f16 bits, round-to-nearest-even.  A NaN is exponent-field 0xFF with a nonzero mantissa and
 // becomes 0x7E00; anything past the range overflows to infinity (0x7C00).  Testing "man != 0" alone
@@ -69,7 +75,7 @@ uint hf_sat_bits(float f) {
 
 void main() {
     const uint i = gl_GlobalInvocationID.x;
-    if (i >= pc.n * 640u) return;
+    if (i >= pc.n * pc.n_ff) return;
     const float a = bg.v[i];
     // SiLU(a) = a * sigmoid(a), written as the CUDA source writes it: a / (1 + exp(-a)).
     bh.v[i] = hf_sat_bits(a / (1.0 + exp(-a)) * bu.v[i]);

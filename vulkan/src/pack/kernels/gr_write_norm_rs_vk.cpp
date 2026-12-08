@@ -8,6 +8,7 @@
 // TWO runtime strides, both passed through rather than assumed: inj_ld (the injection's row stride; both
 // callers pass HC = 4) and ldx (the IMAGE's token stride, defaulted to D when the caller passes 0).
 #include "strata/prefill/kernels.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/vulkan_runtime.hpp"
 #include "strata/vulkan_compat/strata_vk.h"
 
@@ -32,6 +33,8 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
     (void) stream;
     // CUDA's constants, not parameters: kernels.cu:22 declares N = 2560 and HC = 4.
     constexpr uint32_t N = 2560, HC = 4;
+    // Tied to the compiled geometry: a change there must break this build.
+    static_assert(N == strata::core::kCompiledGeometry.n_embd && HC == strata::core::kCompiledGeometry.hc, "this launcher is compiled for core/geometry.hpp");
     constexpr uint32_t D = N * HC;
     const int64_t rows = T * HC;
     // The launcher's own defaults: ldx > 0 ? ldx : D (kernels.cu:2424).

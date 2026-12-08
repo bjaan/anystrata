@@ -9,6 +9,7 @@
 // the same as R's row stride, which is N.  Passing it through rather than assuming is the whole reason this
 // launcher exists separately from gr_norm's.
 #include "strata/prefill/kernels.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/vulkan_runtime.hpp"
 #include "strata/vulkan_compat/strata_vk.h"
 
@@ -32,6 +33,8 @@ void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint1
     (void) stream;
     // CUDA's constants, not parameters: kernels.cu:22 declares N = 2560 and HC = 4.
     constexpr uint32_t N = 2560, HC = 4;
+    // Tied to the compiled geometry: a change there must break this build.
+    static_assert(N == strata::core::kCompiledGeometry.n_embd && HC == strata::core::kCompiledGeometry.hc, "this launcher is compiled for core/geometry.hpp");
     constexpr uint32_t D = N * HC;
     const int64_t rows = T * HC;
     // The launcher's own default: ldx > 0 ? ldx : D (kernels.cu:2381).

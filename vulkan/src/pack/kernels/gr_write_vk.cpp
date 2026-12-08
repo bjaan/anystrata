@@ -8,6 +8,7 @@
 // inj_ld is passed through as a parameter, NOT assumed to be D or HC: both current callers pass HC = 4
 // (prefill.cpp:4534 and :4565), but the CUDA signature takes it from the caller and so does this one.
 #include "strata/prefill/kernels.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/vulkan_runtime.hpp"
 #include "strata/vulkan_compat/strata_vk.h"
 
@@ -29,6 +30,8 @@ void gr_write(float* R, const float* bo, const float* inj, int64_t inj_ld, int64
     (void) stream;
     // CUDA's constants, not parameters: kernels.cu:22 declares N = 2560 and HC = 4.
     constexpr uint32_t N = 2560, HC = 4;
+    // Tied to the compiled geometry: a change there must break this build.
+    static_assert(N == strata::core::kCompiledGeometry.n_embd && HC == strata::core::kCompiledGeometry.hc, "this launcher is compiled for core/geometry.hpp");
     constexpr uint32_t D = N * HC;
 
     const uint64_t ro = strata_vk_compat::off(R), boo = strata_vk_compat::off(bo), ino = strata_vk_compat::off(inj);

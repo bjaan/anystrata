@@ -8,6 +8,7 @@
 // THREE optional outputs, each independently null in CUDA (mixed16, mixed_h, mixed16_lo).  Each absent
 // one binds XN in its place with a flag clearing the write, the dummy-binding rule used throughout.
 #include "strata/prefill/kernels.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/vulkan_runtime.hpp"
 #include "strata/vulkan_compat/strata_vk.h"
 
@@ -30,6 +31,9 @@ void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16
     (void) stream;
     // CUDA's constants, not parameters: kernels.cu:22 declares N = 2560 and HC = 4.
     constexpr uint32_t N = 2560, HC = 4;
+    // Tied to the compiled geometry the way 11 CUDA files do: a change there must break
+    // this build rather than leave the kernel computing the wrong extent.
+    static_assert(N == strata::core::kCompiledGeometry.n_embd && HC == strata::core::kCompiledGeometry.hc, "this launcher is compiled for core/geometry.hpp");
     const int64_t n = T * N;
 
     const uint64_t xo = strata_vk_compat::off(xn), go = strata_vk_compat::off(gated);

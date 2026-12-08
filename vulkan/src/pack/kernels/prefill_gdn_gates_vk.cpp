@@ -5,6 +5,7 @@
 // value-head count, hardcoded in CUDA; Qwen4-35B-A3B uses 32, so this kernel does not fit that width.
 // Ported verbatim rather than retuned: see the .comp header.
 #include "strata/prefill/kernels.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/vulkan_runtime.hpp"
 #include "strata/vulkan_compat/strata_vk.h"
 
@@ -27,6 +28,8 @@ void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate
     (void) stream;
     // CUDA's constant, not a parameter: kernels.cu:23 declares HV = 48.
     constexpr uint32_t HV = 48;
+    // Tied to the compiled geometry: a change there must break this build.
+    static_assert(HV == strata::core::kCompiledGeometry.ssm_v_heads, "this launcher is compiled for core/geometry.hpp");
     const uint64_t abo = strata_vk_compat::off(ab), dto = strata_vk_compat::off(dt), sso = strata_vk_compat::off(ssm_a);
     const uint64_t gto = strata_vk_compat::off(gate), bto = strata_vk_compat::off(beta);
     const uint64_t bufs[5] = {abo, dto, sso, gto, bto};
