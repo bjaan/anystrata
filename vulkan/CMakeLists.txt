@@ -380,6 +380,10 @@ strata_vk_kernel(gr_norm_rs SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels
 strata_vk_kernel(swiglu_interleaved SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP swiglu_interleaved.comp LAUNCHER src/pack/kernels/swiglu_interleaved_vk.cpp)
 strata_vk_kernel(kv_append SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP kv_append.comp LAUNCHER src/pack/kernels/kv_append_vk.cpp)
 strata_vk_kernel(gr_mix_r SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_mix_r.comp LAUNCHER src/pack/kernels/gr_mix_r_vk.cpp)
+strata_vk_kernel(iq_dequant SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP iq_dequant.comp LAUNCHER src/pack/kernels/iq_dequant_vk.cpp)
+# Phase 7.1: iq_dequant_f16 (iq_kernels.cu:3529) — the FIRST strata::kernels trap this port touches, and the
+# function Qwen4's pack path calls (prefill.cpp:4357).  One super-block per thread-group of 32; only Q4_K (12)
+# is ported so far, the rest refuse by name.
 strata_vk_kernel(gr_write_norm_rs SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_write_norm_rs.comp LAUNCHER src/pack/kernels/gr_write_norm_rs_vk.cpp)
 strata_vk_kernel(gdn_rec SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gdn_rec.comp LAUNCHER src/pack/kernels/gdn_rec_vk.cpp)
 # Phase 7.1: gdn_recurrence (kernels.cu:485 cols + :1837 out_norm) — the gated delta net's recurrence, TWO
@@ -1203,6 +1207,7 @@ set(VK_PACK_PORTED_KERNELS
   strata_vk_kernel_swiglu_interleaved
   strata_vk_kernel_kv_append
   strata_vk_kernel_gr_mix_r
+  strata_vk_kernel_iq_dequant
   strata_vk_kernel_gr_write_norm_rs
   strata_vk_kernel_gdn_rec)
 target_link_libraries(anystrata-pack-vk PRIVATE
@@ -1550,6 +1555,16 @@ add_executable(pack_gr_mix_r_vk_parity src/tests/pack_gr_mix_r_vk_parity.cpp)
 target_include_directories(pack_gr_mix_r_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(pack_gr_mix_r_vk_parity PRIVATE strata_vk_kernel_gr_mix_r strata_vk_runtime strata_vk_compat)
 add_test(NAME pack_gr_mix_r_vk_parity COMMAND pack_gr_mix_r_vk_parity)
+
+# Phase 7.1: iq_dequant_f16 — the reference spells CUDA's own get_scale_min_k4 line for line, because the
+# 6-bit-scale/4-bit-min packing straddles two bytes at indices 4..7 and a one-byte read would decode the
+# second half of every super-block wrongly.  Exact comparison: dequantisation has no arithmetic slack.
+add_executable(pack_iq_dequant_vk_parity src/tests/pack_iq_dequant_vk_parity.cpp)
+target_include_directories(pack_iq_dequant_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# The launcher CALLS vk_engine::missing() for a type or size it cannot serve, which lives in
+# missing.cpp here — without strata_vk_stubs the link fails with an undefined reference.
+target_link_libraries(pack_iq_dequant_vk_parity PRIVATE strata_vk_kernel_iq_dequant strata_vk_runtime strata_vk_compat strata_vk_stubs)
+add_test(NAME pack_iq_dequant_vk_parity COMMAND pack_iq_dequant_vk_parity)
 
 # Phase 7.1: gr_write_norm_rs — R starts NON-ZERO because the update is an FMA onto the EXISTING value; a
 # zeroed buffer would hide whether the port accumulates or assigns.  Both runtime strides (inj_ld, ldx) are

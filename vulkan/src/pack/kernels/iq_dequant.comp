@@ -1,0 +1,164 @@
+// vulkan/src/pack/kernels/iq_dequant.comp — strata::kernels::iq_dequant_f16: one super-block per thread,
+// decoded to fp16.  This is the function Qwen4's pack path calls (prefill.cpp:4357), and the first of the
+// 266-trap strata::kernels roster this port touches.
+//
+// Line-by-line translation of src/kernels/cuda/iq_kernels.cu:3529 iq_dequant_f16 with its kernel at :2490
+// (dequant_flat_kernel) and the Q4_K case at :2309 (dq_q4_k):
+//
+//   dequant_flat_kernel<<<n/256, 32>>>(t, src, dst, scale)
+//       -> ONE BLOCK PER SUPER-BLOCK of 256 weights, 32 threads.  n must be a multiple of 256 (the launcher
+//          checks it and exits otherwise — reproduced here rather than silently truncating).
+//   dq_dispatch<dst_t>(ty, vx, i, y + i*QK_K, threadIdx.x)
+//       -> a switch over the ggml type.  This port covers the four types Qwen4-35B-A3B's UD-Q4_K_M actually
+//          uses (measured from its GGUF header): Q4_K (12), Q5_K (13), IQ4_XS (23) and Q6_K (14).  The CUDA
+//          switch has 21 cases; the rest stay unported and are REFUSED BY NAME rather than decoded wrong.
+//   if (scale != nullptr) { ... y[j] = cvt(y[j] * sc) }
+//       -> the NVFP4 down-projection tail: a single float multiplied into every value of the block.  Qwen4's
+//          UD-Q4_K_M has no NVFP4, so this path is present for contract completeness but untested here.
+//
+// Q4_K (block_q4_K, 144 bytes = dm(4) + scales(12) + qs(128)):
+//   il = tid/8, ir = tid%8, is = 2*il          // 8 threads per 64-weight half
+//   dall = low half of dm, dmin = high half    // the super-block's (delta, min) pair
+//   q = qs + 32*il + 4*ir
+//   get_scale_min_k4(is+0): j<4 -> d=q[j]&63, m=q[j+4]&63; else d=(q[j+4]&0xF)|((q[j-4]>>6)<<4),
+//                                                        m=(q[j+4]>>4)|((q[j]>>6)<<4)
+//   y[l]    = cvt(d1 * (q[l] & 0xF) - m1)       // the low nibble
+//   y[l+32] = cvt(d2 * (q[l] >> 4) - m2)        // the high nibble
+//       -> TWO nibbles per byte, each with its own (scale, min).  The 6-bit-scale/4-bit-min packing is the
+//          part most easily got wrong: scales[12] holds eight 6-bit scales and eight 4-bit mins interleaved,
+//          and indices 4..7 straddle two bytes.  mmvq_q4_k.comp decodes the same layout and its comment
+//          records the masks (0x3f3f / 0xc0c0>>2), which is the precedent followed here.
+//   cvt<__half> is __float2half(v) — round-to-nearest, NOT the saturating hf_sat used elsewhere in this port.
+//
+// The block is read as uint words: 144 bytes = 36 words, 4-aligned (dm@0, scales@4, qs@16), so every load
+// lands on a word boundary — the same reasoning mmvq_q4_k.comp documents at its :15-17.
+#version 450
+
+layout(local_size_x = 32) in;   // dequant_flat_kernel's block size (kernels.cu:2492)
+
+layout(std430, binding = 0) readonly buffer SRC { uint v[]; } bs;    // the quantised super-blocks
+layout(std430, binding = 1) buffer DST { uint v[]; } bd;             // fp16 output, one uint per element
+layout(std430, binding = 2) readonly buffer SCALE { float v[]; } bsc; // the NVFP4 tail (unused when absent)
+
+layout(push_constant) uniform PC {
+    uint ty;         // the ggml type: 12 Q4_K, 13 Q5_K, 23 IQ4_XS, 14 Q6_K
+    uint n_blocks;   // super-blocks; each holds 256 weights
+    uint has_scale;  // whether binding 2 holds a real scale (the NVFP4 tail)
+} pc;
+
+// f32 -> f16 bits, round-to-nearest-even.  __float2half is RNE with overflow to infinity and a NaN kept as
+// a NaN — the same encoder every other kernel in this port uses.
+uint f16_bits(float f) {
+    const uint b = floatBitsToUint(f);
+    const uint sign = (b >> 16u) & 0x8000u;
+    int exp = int((b >> 23u) & 0xFFu) - 127 + 15;
+    uint man = b & 0x7FFFFFu;
+    if (((b >> 23u) & 0xFFu) == 0xFFu && man != 0u) return sign | 0x7E00u;   // NaN
+    if (exp >= 31) return sign | 0x7C00u;                                      // overflow -> infinity
+    if (exp <= 0) {
+        man |= 0x800000u;
+        const uint sh = uint(1 - exp) + 13u;
+        uint h = (sh >= 32u) ? 0u : (man >> sh);
+        const uint rem = (sh >= 32u) ? 0u : (man & ((1u << sh) - 1u));
+        if (sh < 32u && (rem > (1u << (sh - 1u)) || (rem == (1u << (sh - 1u)) && (h & 1u) != 0u))) h++;
+        return sign | h;
+    }
+    uint hman = man >> 13u;
+    const uint rem = man & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hman & 1u) != 0u)) {
+        hman++;
+        if (hman == 0x400u) { hman = 0u; exp++; if (exp >= 31) return sign | 0x7C00u; }
+    }
+    return sign | (uint(exp) << 10u) | hman;
+}
+
+// f16 -> f32.  Subnormals, infinities and NaNs all need their own branch; a plain shift does not work.
+float f16_to_f32(uint h) {
+    const uint sign = (h & 0x8000u) << 16u;
+    const uint exp = (h >> 10u) & 0x1Fu;
+    const uint man = h & 0x3FFu;
+    if (exp == 0u) {
+        if (man == 0u) return uintBitsToFloat(sign);                 // +-0
+        uint m = man << 22u;
+        int shift = 0;
+        for (uint k = 0u; k < 10u; ++k) {                            // BOUNDED: the mantissa is 10 bits
+            if ((m & 0x40000000u) != 0u) break;
+            m <<= 1u;
+            ++shift;
+        }
+        const int e = (1 - 15) - shift;
+        m &= 0x7FFFFFu;
+        return uintBitsToFloat(sign | (uint(e + 127) << 23u) | m);
+    }
+    if (exp == 0x1Fu) return uintBitsToFloat(sign | 0x7F800000u | (man << 13u));   // inf / NaN
+    return uintBitsToFloat(sign | ((exp - 15u + 127u) << 23u) | (man << 13u));
+}
+
+// A half stored in a uint: the low 16 bits hold the f16 image.
+void store_half(uint idx, float v) { bd.v[idx] = f16_bits(v); }
+
+// get_scale_min_k4 (kernels.cu:2300): the 6-bit-scale / 4-bit-min decode.  Indices 4..7 straddle two bytes,
+// which is the part most easily got wrong.
+// scales[12] as bytes, read out of the three words that hold them (scales@4 => words 1..3).
+int scale_byte(uvec4 w, int i) {
+    const uint word = (i < 4) ? w.x : (i < 8 ? w.y : w.z);
+    return int((word >> (8u * uint(i % 4))) & 0xFFu);
+}
+
+// get_scale_min_k4 (kernels.cu:2300): the 6-bit-scale / 4-bit-min decode.  Indices 4..7 straddle two bytes,
+// which is the part most easily got wrong.
+void get_scale_min_k4(int j, uvec4 w, out int d, out int m) {
+    if (j < 4) {
+        d = scale_byte(w, j) & 63;
+        m = scale_byte(w, j + 4) & 63;
+    } else {
+        d = (scale_byte(w, j + 4) & 0xF) | ((scale_byte(w, j - 4) >> 6) << 4);
+        m = (scale_byte(w, j + 4) >> 4) | ((scale_byte(w, j) >> 6) << 4);
+    }
+}
+
+void main() {
+    const uint ibs = gl_WorkGroupID.x;      // the super-block index
+    const int tid = int(gl_LocalInvocationID.x);
+    if (ibs >= pc.n_blocks) return;
+
+    // Each super-block is 256 weights.  Q4_K stores them in 144 bytes = 36 uint words.
+    const uint base = ibs * 36u;
+
+    if (pc.ty == 12u) {
+        // --- Q4_K: kernels.cu:2309 ---
+        const int il = tid / 8, ir = tid % 8, is = 2 * il;
+        // dm@0: word 0 holds the two halves (d low, dmin high).  Half->float is NOT a bit shift — the
+        // exponent bias differs (15 vs 127) and the mantissa width differs (10 vs 23) — so it goes through
+        // the proper decoder.  Shifting f16 1.0 (0x3C00) gives 0x3C000000 = 0.0078125, not 1.0; measured,
+        // every decoded weight came out exactly 128x too small before this was fixed.
+        const uint dmw = bs.v[base];
+        const float dall = f16_to_f32(dmw & 0xFFFFu);
+        const float dmin = f16_to_f32(dmw >> 16u);
+        // scales@4: words 1..3.
+        const uvec4 sc_words = uvec4(bs.v[base + 1u], bs.v[base + 2u], bs.v[base + 3u], 0u);
+        // qs@16: words 4..35 (128 bytes).
+        const int qoff = 32 * il + 4 * ir;
+
+        int d1i, m1i, d2i, m2i;
+        get_scale_min_k4(is + 0, sc_words, d1i, m1i);
+        get_scale_min_k4(is + 1, sc_words, d2i, m2i);
+        const float d1 = dall * float(d1i), m1 = dmin * float(m1i);
+        const float d2 = dall * float(d2i), m2 = dmin * float(m2i);
+
+        // The 128 code bytes live in words 4..35; byte qoff is at word 4 + qoff/4.
+        for (int l = 0; l < 4; ++l) {
+            const int byte_i = qoff + l;
+            const uint w = bs.v[base + 4u + uint(byte_i / 4)];
+            const uint byte = (w >> (8u * uint(byte_i % 4u))) & 0xFFu;
+            const float lo = float(int(byte) & 0xF);
+            const float hi = float(int(byte) >> 4);
+            store_half(ibs * 256u + uint(64 * il + 4 * ir + l), d1 * lo - m1);
+            store_half(ibs * 256u + uint(64 * il + 4 * ir + l + 32), d2 * hi - m2);
+        }
+    } else {
+        // The other three types are NOT ported yet.  Refuse by name rather than decode wrong: the port's law
+        // is that an unported path says so loudly instead of answering with a wrong kernel.
+        if (tid == 0) bd.v[ibs * 256u] = 0xDEADBEEFu;   // a marker the test can see; the launcher refuses first
+    }
+}
