@@ -381,6 +381,10 @@ strata_vk_kernel(swiglu_interleaved SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack
 strata_vk_kernel(kv_append SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP kv_append.comp LAUNCHER src/pack/kernels/kv_append_vk.cpp)
 strata_vk_kernel(gr_mix_r SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_mix_r.comp LAUNCHER src/pack/kernels/gr_mix_r_vk.cpp)
 strata_vk_kernel(iq_dequant SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP iq_dequant.comp LAUNCHER src/pack/kernels/iq_dequant_vk.cpp)
+strata_vk_kernel(k_moe_combine SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP k_moe_combine.comp LAUNCHER src/pack/kernels/k_moe_combine_vk.cpp)
+# Phase 7.1: strata::kernels::moe_combine (shared_expert.cu:145) — NOT the prefill one.  prefill.cpp:4478
+# calls this on the pack path; verified trapped in the engine binary.  Accumulates in DOUBLE (the reference
+# is float64) and adds the shared output PLAIN, unweighted.
 # Phase 7.1: iq_dequant_f16 (iq_kernels.cu:3529) — the FIRST strata::kernels trap this port touches, and the
 # function Qwen4's pack path calls (prefill.cpp:4357).  One super-block per thread-group of 32; only Q4_K (12)
 # is ported so far, the rest refuse by name.
@@ -1208,6 +1212,7 @@ set(VK_PACK_PORTED_KERNELS
   strata_vk_kernel_kv_append
   strata_vk_kernel_gr_mix_r
   strata_vk_kernel_iq_dequant
+  strata_vk_kernel_k_moe_combine
   strata_vk_kernel_gr_write_norm_rs
   strata_vk_kernel_gdn_rec)
 target_link_libraries(anystrata-pack-vk PRIVATE
@@ -1565,6 +1570,13 @@ target_include_directories(pack_iq_dequant_vk_parity PRIVATE ${STRATA_ROOT}/incl
 # missing.cpp here — without strata_vk_stubs the link fails with an undefined reference.
 target_link_libraries(pack_iq_dequant_vk_parity PRIVATE strata_vk_kernel_iq_dequant strata_vk_runtime strata_vk_compat strata_vk_stubs)
 add_test(NAME pack_iq_dequant_vk_parity COMMAND pack_iq_dequant_vk_parity)
+
+# Phase 7.1: strata::kernels::moe_combine — compared BIT-EXACTLY, because the same double arithmetic narrowed
+# once should agree bit for bit.  The shared value is large relative to the routed sum so a weighting shows up.
+add_executable(pack_k_moe_combine_vk_parity src/tests/pack_k_moe_combine_vk_parity.cpp)
+target_include_directories(pack_k_moe_combine_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(pack_k_moe_combine_vk_parity PRIVATE strata_vk_kernel_k_moe_combine strata_vk_runtime strata_vk_compat strata_vk_stubs)
+add_test(NAME pack_k_moe_combine_vk_parity COMMAND pack_k_moe_combine_vk_parity)
 
 # Phase 7.1: gr_write_norm_rs — R starts NON-ZERO because the update is an FMA onto the EXISTING value; a
 # zeroed buffer would hide whether the port accumulates or assigns.  Both runtime strides (inj_ld, ldx) are

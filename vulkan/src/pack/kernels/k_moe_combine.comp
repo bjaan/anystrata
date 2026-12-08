@@ -1,0 +1,56 @@
+// vulkan/src/pack/kernels/k_moe_combine.comp — strata::kernels::moe_combine: sum the routed experts' outputs
+// and add the shared expert's, one element per thread.
+//
+// This is the strata::kernels moe_combine (src/kernels/cuda/shared_expert.cu:145), NOT the prefill one I
+// ported earlier — a different function with a different signature, and this is the one prefill.cpp:4478
+// calls on the pack path.  Verified trapped in the engine binary before porting.
+//
+// Line-by-line translation of shared_expert.cu:145 moe_combine_kernel with its launcher at :398:
+//
+//   const int j = blockIdx.x*blockDim.x + threadIdx.x;  if (j >= n_embd) return;
+//       -> one index per thread over n_embd, exact grid ((n_embd+127)/128), no cap, no stride loop.
+//   double acc = 0.0;
+//   for (int e = 0; e < k; ++e) acc += (double) weights[e] * (double) parts[e*n_embd + j];
+//       -> THE ACCUMULATION IS IN DOUBLE, and the source comment says why: "f32 would be defensible for ten
+//          terms, but the reference is float64 and this is one line."  A port that accumulated in float would
+//          differ from the reference in the last bits — and this is the MoE OUTPUT, so the difference lands on
+//          every token.  The double is part of the contract, not an optimisation left out.
+//   if (has_shared) acc += (double) shared[j];
+//       -> THE SHARED OUTPUT IS ADDED PLAIN — "not router-weighted, not renormalised against the routed sum".
+//          A port that weighted it, or folded it into the loop, would be wrong.
+//   y[j] = (float) acc;
+//       -> narrowed once, at the end.
+//
+// The launcher refuses k > 64 rather than truncating (shared_expert.cu:402): "silently summing the first 64
+// of a longer list would be a wrong answer that looks like a right one".  Reproduced here through
+// vk_engine::missing so an over-long list says so loudly instead.
+#version 450
+
+layout(local_size_x = 128) in;   // shared_expert.cu:44 THREADS
+
+layout(std430, binding = 0) readonly buffer PARTS { float v[]; } bp;   // [k][n_embd] the routed experts' outputs
+layout(std430, binding = 1) readonly buffer W { float v[]; } bw;       // [k] the router weights
+layout(std430, binding = 2) readonly buffer SHARED { float v[]; } bs;  // [n_embd] the shared expert (X when absent)
+layout(std430, binding = 3) buffer Y { float v[]; } by;                // [n_embd]
+
+layout(push_constant) uniform PC {
+    uint n_embd;   // columns per token
+    uint k;        // routed experts summed
+    uint has_shared;
+} pc;
+
+void main() {
+    const uint j = gl_GlobalInvocationID.x;
+    if (j >= pc.n_embd) return;
+
+    // DOUBLE, in the reference's own order.  f32 would be defensible for ten terms but the reference is
+    // float64, and this is the MoE output — the difference lands on every token.
+    double acc = 0.0;
+    for (uint e = 0u; e < pc.k; ++e)
+        acc += double(bw.v[e]) * double(bp.v[e * pc.n_embd + j]);
+
+    // The shared output is added PLAIN: not router-weighted, not renormalised against the routed sum.
+    if (pc.has_shared != 0u) acc += double(bs.v[j]);
+
+    by.v[j] = float(acc);
+}
