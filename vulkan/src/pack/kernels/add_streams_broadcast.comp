@@ -1,0 +1,37 @@
+// vulkan/src/pack/kernels/add_streams_broadcast.comp — strata::kernels::add_streams_broadcast: add the FFN's output
+// to the residual, broadcast across the hyper-connection streams.
+//
+// Line-by-line translation of src/kernels/cuda/verify_kernels.cu:610 add_streams_broadcast_kernel with its launcher
+// at :711. prefill.cpp:1691 calls it UNCONDITIONALLY on every layer, so a trap here ends the run.
+//
+//   const int t = blockIdx.y;  i = blockIdx.x*blockDim.x + threadIdx.x;  if (i >= n*hc) return;
+//       -> dim3(ceil(n*hc/256), n_tok): one block per 256 output elements, one grid-y per TOKEN. The launcher
+//          flattens both into x and the shader derives them — the rule this port learned four times.
+//   R[t*n*hc + i] = h[t*n*hc + i] + e[t*n + i % n]
+//       -> THE BROADCAST IS `i % n`: the FFN output e has ONE row of n values per token, and every one of the hc
+//          streams adds the same row. A port indexing e by i would read past its end for hc > 1.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer H { float v[]; } bh;   // [n_tok][hc*n_embd] the FFN output
+layout(std430, binding = 1) readonly buffer E { float v[]; } be;   // [n_tok][n_embd] what to add
+layout(std430, binding = 2) buffer R { float v[]; } br;            // [n_tok][hc*n_embd] the residual
+
+layout(push_constant) uniform PC {
+    uint n;       // n_embd
+    uint hc;      // hyper_connection.count
+} pc;
+
+void main() {
+    // The launcher flattens dim3(ceil(n*hc/256), n_tok) into x; both dimensions are derived here.
+    const uint per_tok = (pc.n * pc.hc + 255u) / 256u;
+    const uint t = gl_WorkGroupID.x / per_tok;
+    const uint gx = gl_WorkGroupID.x % per_tok;
+
+    const uint i = gx * 256u + gl_LocalInvocationID.x;
+    if (i >= pc.n * pc.hc) return;
+
+    // THE BROADCAST IS `i % n`: every stream adds the same row of the FFN output.
+    br.v[t * pc.n * pc.hc + i] = bh.v[t * pc.n * pc.hc + i] + be.v[t * pc.n + (i % pc.n)];
+}

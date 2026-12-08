@@ -57,7 +57,6 @@
 namespace strata::vk_engine { void missing(const char* name); }
 
 namespace strata::kernels { void add_inplace(float * p0, const float * p1, int64_t p2, void * p3) { strata::vk_engine::missing("strata::kernels::add_inplace"); } }
-namespace strata::kernels { void add_streams_broadcast(const float * p0, const float * p1, float * p2, int64_t p3, int p4, int p5, void * p6) { strata::vk_engine::missing("strata::kernels::add_streams_broadcast"); } }
 namespace strata::kernels { void argmax_rows(const float * p0, int p1, int p2, void * p3, int32_t * p4, void * p5) { strata::vk_engine::missing("strata::kernels::argmax_rows"); } }
 namespace strata::kernels { bool argmax_rows_wanted() { strata::vk_engine::missing("strata::kernels::argmax_rows_wanted"); return {}; } }
 namespace strata::kernels { void bf16_gemv(const uint16_t * p0, const uint16_t * p1, float * p2, int64_t p3, int64_t p4, void * p5) { strata::vk_engine::missing("strata::kernels::bf16_gemv"); } }

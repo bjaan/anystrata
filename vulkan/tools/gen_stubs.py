@@ -40,7 +40,8 @@ PORTED = {"s2_gemv", "dequant_s2", "native_quantize_q8_1", "native_mmvq", "nativ
           "s2_gemv_q8",                          # the PLE key projection's Q8_0 GEMV
           "quantize_q8_0",                       # its activation input; ple_block calls both in sequence
           "ple_block",                              # the non-native PLE branch, nine launches of modes 0-6
-          "embedding_gather_dev",                    # Qwen4's token_embd is IQ4_NL, so this runs per token
+          "embedding_gather_dev",                     # Qwen4's token_embd is IQ4_NL, so this runs per token
+          "add_streams_broadcast",                     # prefill.cpp:1691 calls it on every layer
           "qsa_decode_attn_batch",             # KV mode 0 (fp16) only; the other three refuse by name
           "qsa_block_scores",                   # the indexer's warp kernel — what gfx1013 runs
           "qsa_block_topk"}                        # the radix-select top-k; called unconditionally
