@@ -36,6 +36,7 @@ PORTED = {"s2_gemv", "dequant_s2", "native_quantize_q8_1", "native_mmvq", "nativ
           "native_qsa_indexer_append", "native_qsa_indexer_append_steps",
           "native_qsa_indexer_append_batch",   # all four modes share one shader (pc.mode)
           "ple_history_advance",              # the column shift; Qwen4's PLE path
+          "native_ple_postops_batch",           # the seven batch ops; prefill.cpp:2913 calls it
           "qsa_decode_attn_batch",             # KV mode 0 (fp16) only; the other three refuse by name
           "qsa_block_scores",                   # the indexer's warp kernel — what gfx1013 runs
           "qsa_block_topk"}                        # the radix-select top-k; called unconditionally

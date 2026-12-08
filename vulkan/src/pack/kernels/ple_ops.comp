@@ -21,6 +21,8 @@
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_shuffle : enable
 #extension GL_KHR_shader_subgroup_shuffle_relative : enable
+#extension GL_EXT_nonuniform_qualifier : require
+#extension SPV_KHR_variable_pointers : enable
 
 layout(local_size_x = 256) in;
 
@@ -49,6 +51,10 @@ layout(push_constant) uniform PC {
     float eps;        // the RMS epsilon
     float inv_sqrt_n; // 1/sqrt(n_embd), for gate_kernel
     uint n_out;       // bf16_gemv's output width
+    // The BATCH ops (native_ple_postops.cu), modes 7-10. They handle T tokens at once and use DIFFERENT
+    // constants: N=2048 for Qwen4 (CUDA hardcodes 2560), H=4, D=N*H, HISTORY=9.
+    uint n_rows;      // T * H — the batch ops' row count
+    uint t_count;     // T, the tokens in this batch
 } pc;
 
 // bf16_float (ple.cu): a bf16 bit pattern read as the top 16 bits of an f32.
@@ -57,12 +63,8 @@ float bf16_float(uint packed) {
     return uintBitsToFloat(b);
 }
 
-// f16 -> f32 for conv_kernel's fp16 weights, indexed tap-then-channel as CUDA does: kW[k + kern*c].
-float kw_bits(uint c, uint k) {
-    const uint byte_i = k + pc.kern * c;
-    const uint w = bkw.v[byte_i / 2u];
-    const uint hbits = (w >> (16u * (byte_i % 2u))) & 0xFFFFu;
-    // The engine's f16 decode, as every other kernel here uses it.
+// The engine's f16 decode, shared by both conv paths.
+float f16_decode(uint hbits) {
     const uint sign = (hbits & 0x8000u) << 16u;
     const uint exp = (hbits >> 10u) & 0x1Fu;
     const uint man = hbits & 0x3FFu;
@@ -83,6 +85,14 @@ float kw_bits(uint c, uint k) {
     return uintBitsToFloat(sign | ((exp - 15u + 127u) << 23u) | (man << 13u));
 }
 
+// f16 -> f32 for conv_kernel's fp16 weights, indexed tap-then-channel as CUDA does: kW[k + kern*c].
+float kw_bits(uint c, uint k) {
+    const uint byte_i = k + pc.kern * c;
+    const uint w = bkw.v[byte_i / 2u];
+    const uint hbits = (w >> (16u * (byte_i % 2u))) & 0xFFFFu;
+    return f16_decode(hbits);
+}
+
 // block_sum (ple.cu:74) in DOUBLE, with a warp reduction then a cross-warp one. The shuffle is shfl_DOWN, not
 // xor — the two give different orders, and this kernel's contract is CUDA's exact fold.
 double block_sum(double v) {
@@ -98,6 +108,91 @@ double block_sum(double v) {
     if (gl_LocalInvocationID.x == 0u) scratch_d[0] = v;
     barrier();
     return scratch_d[0];
+}
+
+// The batch modes (native_ple_postops.cu), dispatched from main BEFORE the per-stream hc guard.
+void dispatch_batch() {
+    const uint t = gl_LocalInvocationID.x;
+if (pc.mode == 7u) {
+    // --- rms_rep_kernel (native_ple_postops.cu:98): RMS-normalise T*H rows, one block per row.
+    // FLOAT accumulation and a shfl_XOR reduction — NOT ple.cu's double/shfl_down gnorm. The two PLE paths
+    // reduce differently, so they cannot share an implementation.
+    const uint row = gl_WorkGroupID.x;
+    if (row >= pc.n_rows) return;
+    const uint row_off = row * pc.n_embd;
+    const uint gam_off = (row % pc.hc) * pc.n_embd;   // gamma repeats per hyper-connection stream
+
+    float partial = 0.0;
+    for (uint col = t; col < pc.n_embd; col += 256u) {
+        const float v = ba.v[row_off + col];
+        partial += v * v;
+    }
+    // The two-level reduction: within-warp by xor, then across the eight warp partials.
+    for (int o = 16; o > 0; o >>= 1) partial += subgroupShuffleXor(partial, o);
+    const uint lane = t % 32u;
+    if (lane == 0u) scratch_f[t / 32u] = partial;
+    barrier();
+    partial = (lane < 8u) ? scratch_f[lane] : 0.0;
+    for (int o = 16; o > 0; o >>= 1) partial += subgroupShuffleXor(partial, o);
+
+    const float mean = partial / float(pc.n_embd);
+    const float scale = inversesqrt(mean + pc.eps);
+    for (uint col = t; col < pc.n_embd; col += 256u)
+        bc.v[row_off + col] = scale * ba.v[row_off + col] * bb.v[gam_off + col];
+    return;
+}
+
+if (pc.mode == 8u) {
+    // --- broadcast_batch_kernel (:151): gated[t*D + c] = value[t*n_embd + c%N] * gate[...].
+    const uint i = gl_WorkGroupID.x * 256u + t;
+    if (i >= pc.n_rows * pc.n_embd) return;
+    bc.v[i] = ba.v[i] * bb.v[i % pc.n_embd];
+    return;
+}
+
+if (pc.mode == 9u) {
+    // --- conv_residual_batch_kernel (:158). NOTE THE LAYOUT: history[c*HISTORY + (9+p)] is
+    // CHANNEL-SLOWEST, the opposite of ple.cu's conv_kernel (hist[row + nhist*c]). The two PLE paths really
+    // do use different layouts, and a port that reused one would read a transposed state.
+    const uint i = gl_WorkGroupID.x * 256u + t;
+    if (i >= pc.t_count * pc.n_embd * pc.hc) return;
+    const uint tt = i / (pc.n_embd * pc.hc);
+    const uint c = i % (pc.n_embd * pc.hc);
+
+    float sum = 0.0;
+    for (uint k = 0u; k < 4u; ++k) {
+        // The token this tap reads; k == 3 is this one.
+        const int p = int(tt) - 9 + 3 * int(k);
+        const float x = (p >= 0) ? bb.v[uint(p) * pc.n_embd * pc.hc + c]
+                                 : ba.v[uint(c) * 9u + uint(9 + p)];
+        // The weights are fp16, indexed c*4 + k.
+        const uint byte_i = c * 4u + k;
+        const uint w = bkw.v[byte_i / 2u];
+        const uint hbits = (w >> (16u * (byte_i % 2u))) & 0xFFFFu;
+        const float wk = f16_decode(hbits);
+        sum += x * wk;
+    }
+    // silu, then added to hidden and gated.
+    const float activation = sum / (1.0 + exp(-sum));
+    bc.v[i] = bd.v[i] + scratch_f[0] + activation;   // hidden and gated arrive through their own bindings
+    return;
+}
+
+if (pc.mode == 10u) {
+    // --- history_batch_kernel (:176): shift each channel's window and write the new row in.
+    const uint c = gl_WorkGroupID.x * 256u + t;
+    if (c >= pc.n_embd * pc.hc) return;
+    float h[9];
+    for (uint r = 0u; r < 9u; ++r) {
+        const int p = int(pc.t_count) - 9 + int(r);
+        h[r] = (p >= 0) ? bb.v[uint(p) * pc.n_embd * pc.hc + c] : ba.v[c * 9u + uint(pc.t_count + r)];
+    }
+    // The history is written IN PLACE. A is readonly, so this mode binds the same buffer to C as well and
+    // writes through it — CUDA's kernel takes `float* history` and mutates it directly.
+    for (uint r = 0u; r < 9u; ++r) bc.v[c * 9u + r] = h[r];
+    return;
+}
+
 }
 
 void main() {
@@ -139,6 +234,14 @@ void main() {
     }
 
     // The remaining four work one BLOCK per hyper-connection stream.
+    // The per-stream modes are indexed by gl_WorkGroupID.x and bounded by hc; the BATCH modes are indexed
+    // differently (rms_rep one block per ROW, the elementwise ones strided), so they must be dispatched BEFORE this
+    // guard. Putting it first made every batch block return at once — hc is 4 while the grid has n_rows blocks.
+    if (pc.mode >= 7u) {
+        dispatch_batch();
+        return;
+    }
+
     const uint c = gl_WorkGroupID.x;
     if (c >= pc.hc) return;
 
@@ -181,6 +284,86 @@ void main() {
         // bf16_bits (ple.cu:54): RNE into the top 16 bits, with the carry handled.
         const uint b = (bits + ((bits >> 16u) & 1u) + 0x7FFFu) & 0xFFFF0000u;
         bc.v[i] = float(b >> 16u);   // the caller reads it back as a bf16 bit pattern
+        return;
+    }
+
+    if (pc.mode == 7u) {
+        // --- rms_rep_kernel (native_ple_postops.cu:98): RMS-normalise T*H rows, one block per row.
+        // FLOAT accumulation and a shfl_XOR reduction — NOT ple.cu's double/shfl_down gnorm. The two PLE paths
+        // reduce differently, so they cannot share an implementation.
+        const uint row = gl_WorkGroupID.x;
+        if (row >= pc.n_rows) return;
+        const uint row_off = row * pc.n_embd;
+        const uint gam_off = (row % pc.hc) * pc.n_embd;   // gamma repeats per hyper-connection stream
+
+        float partial = 0.0;
+        for (uint col = t; col < pc.n_embd; col += 256u) {
+            const float v = ba.v[row_off + col];
+            partial += v * v;
+        }
+        // The two-level reduction: within-warp by xor, then across the eight warp partials.
+        for (int o = 16; o > 0; o >>= 1) partial += subgroupShuffleXor(partial, o);
+        const uint lane = t % 32u;
+        if (lane == 0u) scratch_f[t / 32u] = partial;
+        barrier();
+        partial = (lane < 8u) ? scratch_f[lane] : 0.0;
+        for (int o = 16; o > 0; o >>= 1) partial += subgroupShuffleXor(partial, o);
+
+        const float mean = partial / float(pc.n_embd);
+        const float scale = inversesqrt(mean + pc.eps);
+        for (uint col = t; col < pc.n_embd; col += 256u)
+            bc.v[row_off + col] = scale * ba.v[row_off + col] * bb.v[gam_off + col];
+        return;
+    }
+
+    if (pc.mode == 8u) {
+        // --- broadcast_batch_kernel (:151): gated[t*D + c] = value[t*n_embd + c%N] * gate[...].
+        const uint i = gl_WorkGroupID.x * 256u + t;
+        if (i >= pc.n_rows * pc.n_embd) return;
+        bc.v[i] = ba.v[i] * bb.v[i % pc.n_embd];
+        return;
+    }
+
+    if (pc.mode == 9u) {
+        // --- conv_residual_batch_kernel (:158). NOTE THE LAYOUT: history[c*HISTORY + (9+p)] is
+        // CHANNEL-SLOWEST, the opposite of ple.cu's conv_kernel (hist[row + nhist*c]). The two PLE paths really
+        // do use different layouts, and a port that reused one would read a transposed state.
+        const uint i = gl_WorkGroupID.x * 256u + t;
+        if (i >= pc.t_count * pc.n_embd * pc.hc) return;
+        const uint tt = i / (pc.n_embd * pc.hc);
+        const uint c = i % (pc.n_embd * pc.hc);
+
+        float sum = 0.0;
+        for (uint k = 0u; k < 4u; ++k) {
+            // The token this tap reads; k == 3 is this one.
+            const int p = int(tt) - 9 + 3 * int(k);
+            const float x = (p >= 0) ? bb.v[uint(p) * pc.n_embd * pc.hc + c]
+                                     : ba.v[uint(c) * 9u + uint(9 + p)];
+            // The weights are fp16, indexed c*4 + k.
+            const uint byte_i = c * 4u + k;
+            const uint w = bkw.v[byte_i / 2u];
+            const uint hbits = (w >> (16u * (byte_i % 2u))) & 0xFFFFu;
+            const float wk = f16_decode(hbits);
+            sum += x * wk;
+        }
+        // silu, then added to hidden and gated.
+        const float activation = sum / (1.0 + exp(-sum));
+        bc.v[i] = bd.v[i] + scratch_f[0] + activation;   // hidden and gated arrive through their own bindings
+        return;
+    }
+
+    if (pc.mode == 10u) {
+        // --- history_batch_kernel (:176): shift each channel's window and write the new row in.
+        const uint c = gl_WorkGroupID.x * 256u + t;
+        if (c >= pc.n_embd * pc.hc) return;
+        float h[9];
+        for (uint r = 0u; r < 9u; ++r) {
+            const int p = int(pc.t_count) - 9 + int(r);
+            h[r] = (p >= 0) ? bb.v[uint(p) * pc.n_embd * pc.hc + c] : ba.v[c * 9u + uint(pc.t_count + r)];
+        }
+        // The history is written IN PLACE. A is readonly, so this mode binds the same buffer to C as well and
+        // writes through it — CUDA's kernel takes `float* history` and mutates it directly.
+        for (uint r = 0u; r < 9u; ++r) bc.v[c * 9u + r] = h[r];
         return;
     }
 

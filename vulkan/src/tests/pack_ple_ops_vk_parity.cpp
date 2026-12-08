@@ -30,7 +30,7 @@ using namespace strata;
 namespace strata::kernels {
 void ple_op(uint32_t mode, const void* a, const void* b, void* c, uint64_t n_embd, uint64_t hc, uint64_t hc_dim,
             uint64_t nhist, uint64_t kern, uint64_t dil, float eps, float inv_sqrt_n, uint64_t n_out,
-            const void* d3, void* stream);
+            const void* d3, void* stream, uint64_t n_rows_in = 0, uint64_t t_count_in = 0);
 }  // namespace strata::kernels
 
 namespace {
@@ -195,6 +195,94 @@ int run_add3(uint32_t n, uint32_t seed) {
     return pass ? 0 : 1;
 }
 
+// rms_rep_kernel (native_ple_postops.cu:98): RMS-normalise T*H rows, one block per row. FLOAT accumulation and a
+// shfl_XOR reduction — NOT ple.cu's double/shfl_down gnorm, so the two PLE paths reduce differently.
+int run_rms_rep(uint32_t n_embd, uint32_t hc, uint32_t rows, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+    const uint32_t hc_dim = n_embd * hc;
+
+    std::vector<float> input((size_t) rows * n_embd), gamma((size_t) hc * n_embd);
+    for (auto& v : input) v = u(rng);
+    for (auto& v : gamma) v = 1.0f + 0.1f * float(v == 0.0f);
+
+    vk::Arena& arena = vk::Arena::instance();
+    const uint64_t s_in = (uint64_t) rows * n_embd * 4, s_gam = (uint64_t) hc * n_embd * 4;
+    const uint64_t din = arena.alloc(s_in), dgam = arena.alloc(s_gam), dout = arena.alloc(s_in);
+    vk::copy_h2d((void*)(uintptr_t) din, input.data(), s_in, (void*) nullptr);
+    vk::copy_h2d((void*)(uintptr_t) dgam, gamma.data(), s_gam, (void*) nullptr);
+    vk::fill_d((void*)(uintptr_t) dout, 0xFE, s_in, (void*) nullptr);
+
+    strata::kernels::ple_op(7u, (const void*) strata_vk_compat::wrap((vk::DevicePtr) din),
+                            (const void*) strata_vk_compat::wrap((vk::DevicePtr) dgam),
+                            (void*) strata_vk_compat::wrap((vk::DevicePtr) dout), n_embd, hc, hc_dim, 0, 0, 0, 1e-6f,
+                            0.0f, 0, nullptr, (void*) nullptr, rows, 0);
+
+    std::vector<float> got((size_t) rows * n_embd, 0.0f);
+    vk::copy_d2h(got.data(), (void*)(uintptr_t) dout, s_in, (void*) nullptr);
+
+    // The reference: per row, the mean square over n_embd, then scale * x * gamma[row % hc].
+    long long bad = 0;
+    double worst = 0.0;
+    for (uint32_t r = 0; r < rows; ++r) {
+        double ss = 0.0;
+        for (uint32_t c = 0; c < n_embd; ++c) ss += (double) input[(size_t) r * n_embd + c] * input[(size_t) r * n_embd + c];
+        const float scale = 1.0f / std::sqrt((float) (ss / (double) n_embd) + 1e-6);
+        for (uint32_t c = 0; c < n_embd; ++c) {
+            const float want = scale * input[(size_t) r * n_embd + c] * gamma[(size_t) (r % hc) * n_embd + c];
+            const double d = std::fabs((double) got[(size_t) r * n_embd + c] - (double) want);
+            if (d > worst) worst = d;
+            if (d > 1e-5) ++bad;
+        }
+    }
+
+    const bool pass = bad == 0;
+    std::printf("%-34s rows %u: %lld beyond 1e-5, worst %.3e %s\n", "ple rms_rep", rows, bad, worst,
+                pass ? "PASS" : "FAIL");
+    return pass ? 0 : 1;
+}
+
+// history_batch_kernel (:176): shift each channel's window and write the new row in. CHANNEL-SLOWEST here
+// (history[c*HISTORY + r]), the opposite of ple.cu's ple_history_advance — a real difference between the two paths.
+int run_history_batch(uint32_t n_embd, uint32_t hc, uint32_t T, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+    const uint32_t D = n_embd * hc;
+
+    std::vector<float> hist((size_t) D * 9), norm((size_t) T * D);
+    for (auto& v : hist) v = u(rng);
+    for (auto& v : norm) v = u(rng);
+
+    vk::Arena& arena = vk::Arena::instance();
+    const uint64_t s_hist = (uint64_t) D * 9 * 4, s_norm = (uint64_t) T * D * 4;
+    const uint64_t dh = arena.alloc(s_hist), dn = arena.alloc(s_norm);
+    vk::copy_h2d((void*)(uintptr_t) dh, hist.data(), s_hist, (void*) nullptr);
+    vk::copy_h2d((void*)(uintptr_t) dn, norm.data(), s_norm, (void*) nullptr);
+
+    strata::kernels::ple_op(10u, (const void*) strata_vk_compat::wrap((vk::DevicePtr) dh),
+                            (const void*) strata_vk_compat::wrap((vk::DevicePtr) dn),
+                            (void*) strata_vk_compat::wrap((vk::DevicePtr) dh), n_embd, hc, D, 9, 0, 0, 0.0f, 0.0f,
+                            0, nullptr, (void*) nullptr, D, T);
+
+    std::vector<float> got((size_t) D * 9, 0.0f);
+    vk::copy_d2h(got.data(), (void*)(uintptr_t) dh, s_hist, (void*) nullptr);
+
+    // The reference: for each channel c, the last nine rows are the newest eight from `norm` plus the oldest.
+    long long bad = 0;
+    for (uint32_t c = 0; c < D; ++c) {
+        float h[9];
+        for (uint32_t r = 0; r < 9u; ++r) {
+            const int p = int(T) - 9 + int(r);
+            h[r] = (p >= 0) ? norm[(size_t) p * D + c] : hist[(size_t) c * 9u + uint(T + r)];
+        }
+        for (uint32_t r = 0; r < 9u; ++r)
+            if (got[(size_t) c * 9u + r] != h[r]) ++bad;
+    }
+    const bool pass = bad == 0;
+    std::printf("%-34s T %u: %s %s\n", "ple history_batch", T, pass ? "exact" : "MISMATCH", pass ? "PASS" : "FAIL");
+    return pass ? 0 : 1;
+}
+
 }  // namespace
 
 int main() {
@@ -213,6 +301,10 @@ int main() {
     bad += run_bcast(128, 4, 37);
     // add3: three inputs, which a two-input port would silently drop one of.
     bad += run_add3(512, 41);
+
+    // The BATCH ops (native_ple_postops.cu): rms_rep and history_batch.
+    bad += run_rms_rep(128, 4, 8, 53);
+    bad += run_history_batch(128, 4, 12, 59);
 
     std::printf("pack_ple_ops_vk_parity %s\n", bad ? "FAIL" : "PASS");
     return bad ? 1 : 0;
