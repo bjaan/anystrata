@@ -1,0 +1,199 @@
+// vulkan/src/pack/kernels/ple_ops.comp — the seven small kernels ple_block launches, selected by pc.mode.
+//
+// Line-by-line translations of src/kernels/cuda/ple.cu: gnorm_kernel (:308), to_bf16_kernel (:326),
+// bf16_gemv_kernel (:334), gate_kernel (:339), bcast_kernel (:342), conv_kernel (:347) and add3_kernel (:350).
+// Each is 4-18 lines, and they share block_sum (:74) — so one shader with a mode selector keeps them from
+// drifting apart in how they reduce.
+//
+// WHY THESE MATTER: Qwen4-35B-A3B carries ple.layers = 5, so per-layer embeddings run on five of its layers and
+// prefill.cpp:2913/:2926 calls both entry points. They are trapped today, which ends the run.
+//
+// THREE properties the test pins, each a documented way this code has been wrong before:
+//   1. conv_kernel IS ROW-FASTEST: hist[row + nhist*c]. The source comment records that channel-slowest
+//      (`row*hc_dim + c`) "is the natural thing to write and would read a transposed state", and that
+//      ple_layer_xcheck.cpp L79-83 records getting it wrong once already.
+//   2. gnorm_kernel rounds each PRODUCT in f32 before widening to double — `(ggml_float)(x[i]*x[i])`. Accumulating
+//      the squares in double from the start would differ in the last bits.
+//   3. gate_kernel's magnitude is clamped: sqrtf(fmaxf(fabsf(s), 1e-6f)), with the SIGN taken separately. A port
+//      that clamped s itself would lose the sign near zero.
+#version 450
+
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_KHR_shader_subgroup_shuffle_relative : enable
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer A { float v[]; } ba;   // x / key / hist / emb / hidden
+layout(std430, binding = 1) readonly buffer B { float v[]; } bb;   // w / query / norm / value
+layout(std430, binding = 2) buffer C { float v[]; } bc;            // y / gate / gated / conv / result
+// conv_kernel's fp16 weights, and add3_kernel's third input. Unused modes bind A in their place (the dummy rule).
+layout(std430, binding = 3) readonly buffer KW { uint v[]; } bkw;
+layout(std430, binding = 4) readonly buffer D { float v[]; } bd;
+// Uint views of A and B for the modes whose inputs are bf16/f16 bit patterns rather than floats.
+layout(std430, binding = 5) readonly buffer AU { uint v[]; } bau;
+layout(std430, binding = 6) readonly buffer BU { uint v[]; } bbu;
+
+// block_sum's staging. File scope: GLSL forbids `shared` in a nested scope.
+shared double scratch_d[8];
+shared float scratch_f[32];
+
+layout(push_constant) uniform PC {
+    uint mode;        // 0 gnorm, 1 to_bf16, 2 bf16_gemv, 3 gate, 4 bcast, 5 conv, 6 add3
+    uint n_embd;      // the model's embedding width
+    uint hc;          // hyper_connection.count
+    uint hc_dim;      // hc * n_embd
+    uint nhist;       // the conv state's history rows
+    uint kern;        // the conv kernel size
+    uint dil;         // its dilation
+    float eps;        // the RMS epsilon
+    float inv_sqrt_n; // 1/sqrt(n_embd), for gate_kernel
+    uint n_out;       // bf16_gemv's output width
+} pc;
+
+// bf16_float (ple.cu): a bf16 bit pattern read as the top 16 bits of an f32.
+float bf16_float(uint packed) {
+    const uint b = (packed & 0xFFFFu) << 16u;
+    return uintBitsToFloat(b);
+}
+
+// f16 -> f32 for conv_kernel's fp16 weights, indexed tap-then-channel as CUDA does: kW[k + kern*c].
+float kw_bits(uint c, uint k) {
+    const uint byte_i = k + pc.kern * c;
+    const uint w = bkw.v[byte_i / 2u];
+    const uint hbits = (w >> (16u * (byte_i % 2u))) & 0xFFFFu;
+    // The engine's f16 decode, as every other kernel here uses it.
+    const uint sign = (hbits & 0x8000u) << 16u;
+    const uint exp = (hbits >> 10u) & 0x1Fu;
+    const uint man = hbits & 0x3FFu;
+    if (exp == 0u) {
+        if (man == 0u) return uintBitsToFloat(sign);
+        uint m = man << 22u;
+        int shift = 0;
+        for (uint q = 0u; q < 10u; ++q) {
+            if ((m & 0x40000000u) != 0u) break;
+            m <<= 1u;
+            ++shift;
+        }
+        const int e = (1 - 15) - shift;
+        m &= 0x7FFFFFu;
+        return uintBitsToFloat(sign | (uint(e + 127) << 23u) | m);
+    }
+    if (exp == 0x1Fu) return uintBitsToFloat(sign | 0x7F800000u | (man << 13u));
+    return uintBitsToFloat(sign | ((exp - 15u + 127u) << 23u) | (man << 13u));
+}
+
+// block_sum (ple.cu:74) in DOUBLE, with a warp reduction then a cross-warp one. The shuffle is shfl_DOWN, not
+// xor — the two give different orders, and this kernel's contract is CUDA's exact fold.
+double block_sum(double v) {
+    barrier();
+    const uint lane = gl_LocalInvocationID.x & 31u, warp = gl_LocalInvocationID.x >> 5u;
+    for (int off = 16; off > 0; off >>= 1) v += subgroupShuffleDown(v, off);
+    if (lane == 0u) scratch_d[warp] = v;
+    barrier();
+    const uint nw = (gl_WorkGroupSize.x + 31u) >> 5u;
+    v = (gl_LocalInvocationID.x < nw) ? scratch_d[gl_LocalInvocationID.x] : 0.0;
+    if (warp == 0u)
+        for (int off = 16; off > 0; off >>= 1) v += subgroupShuffleDown(v, off);
+    if (gl_LocalInvocationID.x == 0u) scratch_d[0] = v;
+    barrier();
+    return scratch_d[0];
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+
+    if (pc.mode == 5u) {
+        // --- conv_kernel (:347). ROW-FASTEST: hist[row + nhist*c]. Channel-slowest would read a transposed
+        // state, which ple_layer_xcheck.cpp L79-83 records getting wrong once already.
+        const uint c = gl_WorkGroupID.x * 256u + t;
+        if (c >= pc.hc_dim) return;
+        float acc = 0.0;
+        for (uint k = 0u; k < pc.kern; ++k) {
+            // Tap 0 reads the FURTHEST back.
+            const int row = int(pc.nhist) - int(pc.kern - 1 - k) * int(pc.dil);
+            // The last tap reads the freshly normalised row instead of the history.
+            const float v = (row == int(pc.nhist)) ? bb.v[c] : ba.v[uint(row) + uint(pc.nhist) * c];
+            // THE WEIGHT IS kW[k + kern*c] IN FP16 — indexed by tap THEN channel, not the other way round.
+            acc += kw_bits(c, k) * v;
+        }
+        // THE OUTPUT IS silu(acc), not the raw accumulator (ple.cu:369).
+        bc.v[c] = acc / (1.0 + exp(-acc));
+        return;
+    }
+
+    if (pc.mode == 6u) {
+        // --- add3_kernel (:350): result = hidden + gated + conv. THREE inputs, so binding 3 carries the third.
+        const uint i = gl_WorkGroupID.x * 256u + t;
+        if (i >= pc.hc_dim) return;
+        bc.v[i] = ba.v[i] + bb.v[i] + bd.v[i];
+        return;
+    }
+
+    if (pc.mode == 4u) {
+        // --- bcast_kernel (:342): gated[c] = value[c % n_embd] * gate[c / n_embd].
+        const uint i = gl_WorkGroupID.x * 256u + t;
+        if (i >= pc.hc_dim) return;
+        bc.v[i] = ba.v[i % pc.n_embd] * bb.v[i / pc.n_embd];
+        return;
+    }
+
+    // The remaining four work one BLOCK per hyper-connection stream.
+    const uint c = gl_WorkGroupID.x;
+    if (c >= pc.hc) return;
+
+    if (pc.mode == 0u) {
+        // --- gnorm_kernel (:308): RMS-normalise one stream, accumulating in DOUBLE.
+        // THE PRODUCT IS ROUNDED IN F32 BEFORE IT IS WIDENED — `(ggml_float)(x[i]*x[i])`. Accumulating the
+        // squares in double from the start would differ in the last bits.
+        double acc = 0.0;
+        for (uint d = t; d < pc.n_embd; d += 256u) {
+            const float sq = ba.v[uint(c) * pc.n_embd + d] * ba.v[uint(c) * pc.n_embd + d];
+            acc += double(sq);
+        }
+        const float mean = float(block_sum(acc) / double(pc.n_embd));
+        const float scale = inversesqrt(mean + pc.eps);
+        for (uint d = t; d < pc.n_embd; d += 256u)
+            bc.v[uint(c) * pc.n_embd + d] = ba.v[uint(c) * pc.n_embd + d] * scale * bb.v[uint(c) * pc.n_embd + d];
+        return;
+    }
+
+    if (pc.mode == 3u) {
+        // --- gate_kernel (:339): a sigmoid of a clamped magnitude with the sign taken separately.
+        double acc = 0.0;
+        for (uint d = t; d < pc.n_embd; d += 256u)
+            acc += double(ba.v[uint(c) * pc.n_embd + d] * bb.v[uint(c) * pc.n_embd + d]);
+        // CUDA divides by 1.0 explicitly before the cast; the result is the same but the form is kept verbatim.
+        const float s = float(block_sum(acc) / 1.0) * pc.inv_sqrt_n;
+        // THE MAGNITUDE IS CLAMPED, and the SIGN is taken separately: clamping s itself would lose the sign.
+        const float mag = sqrt(max(abs(s), 1e-6));
+        const float sgn = (s > 0.0) ? 1.0 : ((s < 0.0) ? -1.0 : 0.0);
+        if (t == 0u) bc.v[c] = 1.0 / (1.0 + exp(-(sgn * mag)));
+        return;
+    }
+
+    if (pc.mode == 1u) {
+        // --- to_bf16_kernel (:326): CONVERT f32 to bf16 BITS (uint16), not a float holding the top half.
+        // The output buffer is uint16_t*, so the result is stored as two bytes per element in a uint.
+        const uint i = gl_WorkGroupID.x * 256u + t;
+        if (i >= pc.n_embd) return;
+        const uint bits = floatBitsToUint(ba.v[i]);
+        // bf16_bits (ple.cu:54): RNE into the top 16 bits, with the carry handled.
+        const uint b = (bits + ((bits >> 16u) & 1u) + 0x7FFFu) & 0xFFFF0000u;
+        bc.v[i] = float(b >> 16u);   // the caller reads it back as a bf16 bit pattern
+        return;
+    }
+
+    // mode 2: bf16_gemv_kernel (:334) — a matrix-vector product whose inputs are BOTH uint16 bf16 patterns.
+    // One thread per OUTPUT row, accumulating the whole dot in DOUBLE (not strided across threads).
+    const uint o = gl_WorkGroupID.x * 256u + t;
+    if (o >= pc.n_out) return;
+    double acc = 0.0;
+    for (uint i = 0; i < pc.n_embd; ++i) {
+        // The gemv's inputs are uint16 bf16 patterns, read through the uint view of the same buffer.
+        const float xv = bf16_float(bau.v[i]);
+        const float wv = bf16_float(bbu.v[uint(o) * pc.n_embd + i]);
+        acc += double(xv) * double(wv);
+    }
+    bc.v[o] = float(acc);
+}
