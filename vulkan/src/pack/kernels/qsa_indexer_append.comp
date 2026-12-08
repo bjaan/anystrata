@@ -69,6 +69,16 @@ layout(push_constant) uniform PC {
     float corr_high;
     float ext_factor;
     float mscale;
+    // The batch form's parameters (native_qsa_indexer.cu:340).  mode selects which of the four kernels runs:
+    // 0 = the per-token append_steps body, 1 = append_first (p0 == 0), 2 = append_blocks, 3 = append_tail.
+    uint   mode;
+    uint   n;            // cells in the batch
+    uint   p0;           // the batch's first position
+    uint   first_block;
+    uint   last_block;
+    // GLSL ES has no int64_t.  Positions and cell counts are uint here: CUDA uses int64_t, but every value
+    // this kernel sees (a position within a context, a block index) is far below 2^31, so the uint arithmetic
+    // gives identical results.  Recorded rather than silently narrowed — the same note kv_append carries.
 } pc;
 
 // f32 -> f16 bits, RNE; and back.  The indexer's round trip through F16 is part of its contract, so both
@@ -146,8 +156,89 @@ float warp_sum(float x) {
     return x;
 }
 
+// The pooled value: RMS-normed `values[d]`, rope-rotated when d < ROT.  Shared by every mode, so the four
+// kernels cannot drift apart in how they rotate (native_qsa_indexer.cu:154 pooled_value).
+float pooled_value(uint d, int rope_pos, bool zero_pos) {
+    float y = values_t[d];
+    if (d < 64u) {   // ROT
+        const uint pair = d % 32u;   // ROT/2
+        const float theta_extrap =
+            (zero_pos ? 0.0 : float(rope_pos)) * pow(pc.theta_scale, float(pair));
+        float c, s;
+        rope_scaled_angle(theta_extrap, pc.freq_scale, pc.corr_low, pc.corr_high, pc.ext_factor, pc.mscale,
+                          int(pair), c, s);
+        const float a = values_t[pair];
+        const float z = values_t[pair + 32u];   // ROT/2
+        y = (d < 32u) ? (a * c - z * s) : (a * s + z * c);
+    }
+    return y;
+}
+
+// norm_scale (native_qsa_indexer.cu:174): the two-level sum of mean^2 over the block's D active threads.
+float norm_scale(float mean) {
+    const uint d = gl_LocalInvocationID.x;
+    float square_sum = (d < 128u) ? mean * mean : 0.0f;
+    square_sum = warp_sum(square_sum);
+    const uint lane = d % 32u;
+    if (lane == 0u) partials[d / 32u] = square_sum;
+    barrier();
+    square_sum = (lane < 8u) ? partials[lane] : 0.0f;
+    return warp_sum(square_sum);
+}
+
 void main() {
-    const uint d = gl_LocalInvocationID.x;   // 0..255; only d < D=128 does work
+    const uint d = gl_LocalInvocationID.x;   // 0..256; only d < D=128 does work in most modes
+
+    if (pc.mode == 3u) {
+        // --- append_tail (:247): slot s holds the batch's last cell with cell % R == s, if any.
+        const uint s_slot = gl_WorkGroupID.x;
+        if (d >= 128u) return;
+        const uint last = pc.p0 + pc.n - 1u;
+        // The last cell <= last whose index mod R equals s_slot.
+        const uint cell = last - ((last % 4u + 4u - s_slot) % 4u);
+        if (cell < pc.p0) return;
+        bt.v[s_slot * 128u + d] = f16_to_f32(f16_bits(braw.v[(cell - pc.p0) * 128u + d]));
+        return;
+    }
+
+    if (pc.mode == 1u || pc.mode == 2u) {
+        // --- append_first (:186) and append_blocks (:212).  Both pool one cell from R keys, some read from
+        // raw and some from the tail, then rotate and store.
+        const uint b = (pc.mode == 1u) ? 0u : (pc.first_block + gl_WorkGroupID.x);
+
+        float mean = 0.0;
+        if (d < 128u) {
+            // Cell b*R+j reads from raw when it is inside the batch, else from the tail.
+            float sum = 0.0;
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint cell = b * 4u + j;
+                sum += (cell >= pc.p0) ? f16_to_f32(f16_bits(braw.v[(cell - pc.p0) * 128u + d]))
+                                       : bt.v[j * 128u + d];
+            }
+            mean = fma(0.25, sum, 0.0);
+        }
+        const float square_sum = norm_scale(mean);
+        const float scale = inversesqrt(square_sum / 128.0 + pc.epsilon);
+        if (d < 128u) values_t[d] = scale * mean * bgam.v[d];
+        barrier();
+        if (d >= 128u) return;
+
+        const int rope_pos = (pc.mode == 1u) ? 0 : int(pc.pos_base + 4u * b);
+        const float y = pooled_value(d, rope_pos, pc.mode == 1u);
+        if (pc.mode == 1u) {
+            // append_first writes BOTH pooled[0] and dead: position 0 is the sequence's spare.
+            bp.v[d] = y;
+            bdead.v[d] = y;
+        } else {
+            bp.v[b * 128u + d] = y;
+            if (b == pc.last_block) {
+                // The carry-forward into the next block, and the block position only on the last one.
+                bp.v[(b + 1u) * 128u + d] = bdead.v[d];
+                if (d == 0u) bbp.v[0] = rope_pos;
+            }
+        }
+        return;
+    }
 
     for (uint step_idx = 0u; step_idx < pc.n_steps; ++step_idx) {
         const int pos = bpos.v[step_idx * pc.pos_stride];

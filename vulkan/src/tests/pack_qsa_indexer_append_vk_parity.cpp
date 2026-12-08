@@ -216,6 +216,114 @@ int run_case(const char* name, int n_steps, int64_t max_cells, uint32_t seed) {
     return pass ? 0 : 1;
 }
 
+// The BATCH form: CUDA's append_first + append_blocks + append_tail, deriving positions from p0 and n.
+// This is the engine's DEFAULT path (prefill.cpp:3133 makes per-token opt-in).
+//
+// `pre` runs an EARLIER batch first, because a batch with p0 > 0 reads its tail from the PREVIOUS call: CUDA
+// orders append_blocks BEFORE append_tail, so the tail holds keys the last call left.  Starting it zeroed would
+// pool zeros where CUDA pools real keys — which is exactly what the first p0=5 case did.
+int run_batch_case(const char* name, int64_t n, int64_t p0, int64_t max_cells, uint32_t seed, int64_t pre = 0) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+
+    const kernels::QsaShapes s = kernels::qsa_real_shapes();
+    const float epsilon = kernels::qsa_rms_eps();
+    kernels::RopeScaling scaling;   // None
+
+    std::vector<float> raw((size_t) n * D), gamma(D);
+    for (auto& v : raw) v = u(rng);
+    for (auto& v : gamma) v = 1.0f + 0.05f * float(v == 0.0f);
+
+    kernels::QsaIndexerBuffers b{};
+    vk::Arena& arena = vk::Arena::instance();
+    const uint64_t s_raw = (uint64_t) n * D * 4, s_gam = (uint64_t) D * 4;
+    const uint64_t s_tail = (uint64_t) (R - 1) * D * 4, s_dead = (uint64_t) D * 4;
+    const uint64_t s_pool = (uint64_t) (max_cells / R + 1) * D * 4;
+    const uint64_t draw = arena.alloc(s_raw), dgam = arena.alloc(s_gam);
+    const uint64_t dtail = arena.alloc(s_tail), ddead = arena.alloc(s_dead);
+    const uint64_t dpool = arena.alloc(s_pool), dbp = arena.alloc(4);
+    b.tail = (float*) strata_vk_compat::wrap((vk::DevicePtr) dtail);
+    b.dead = (float*) strata_vk_compat::wrap((vk::DevicePtr) ddead);
+    b.pooled = (float*) strata_vk_compat::wrap((vk::DevicePtr) dpool);
+    b.block_pos = (int32_t*) strata_vk_compat::wrap((vk::DevicePtr) dbp);
+    vk::copy_h2d((void*)(uintptr_t) draw, raw.data(), s_raw, (void*) nullptr);
+    vk::copy_h2d((void*)(uintptr_t) dgam, gamma.data(), s_gam, (void*) nullptr);
+    vk::fill_d((void*)(uintptr_t) dtail, 0xFE, s_tail, (void*) nullptr);
+    vk::fill_d((void*)(uintptr_t) ddead, 0xFD, s_dead, (void*) nullptr);
+    vk::fill_d((void*)(uintptr_t) dpool, 0xFB, s_pool, (void*) nullptr);
+
+    // The earlier batch, if any: it populates the tail this one reads.
+    if (pre > 0) {
+        kernels::native_qsa_indexer_append_batch((const float*) strata_vk_compat::wrap((vk::DevicePtr) draw), pre, 0,
+                                                 0, (const float*) strata_vk_compat::wrap((vk::DevicePtr) dgam),
+                                                 epsilon, b, s, max_cells, scaling, (void*) nullptr);
+    }
+
+    kernels::native_qsa_indexer_append_batch((const float*) strata_vk_compat::wrap((vk::DevicePtr) draw), n, p0, 0,
+                                             (const float*) strata_vk_compat::wrap((vk::DevicePtr) dgam), epsilon, b,
+                                             s, max_cells, scaling, (void*) nullptr);
+
+    std::vector<float> got_pool((size_t) (max_cells / R + 1) * D, 0.0f);
+    vk::copy_d2h(got_pool.data(), (void*)(uintptr_t) dpool, s_pool, (void*) nullptr);
+
+    // The reference: for each completed block b, pool its R cells — from raw when the cell is inside the batch,
+    // else from the tail (which starts zeroed here).  Then append_tail's slots.
+    const int64_t first = (p0 <= R - 1) ? 0 : (p0 - (R - 1) + R - 1) / R;
+    const int64_t last = (p0 + n - 1 >= R - 1) ? (p0 + n - 1 - (R - 1)) / R : -1;
+    std::vector<float> tail_ref((size_t) (R - 1) * D, 0.0f);
+    // An earlier batch's append_tail populates the tail this one reads: CUDA orders append_blocks BEFORE
+    // append_tail, so the tail always holds the PREVIOUS call's last cells.
+    if (pre > 0) {
+        const int64_t last_cell = pre - 1;
+        for (uint32_t slot = 0; slot < (uint32_t) (R - 1); ++slot) {
+            const int64_t cell = last_cell - ((last_cell % R + R - int64_t(slot)) % R);
+            if (cell < 0) continue;
+            for (int d = 0; d < D; ++d)
+                tail_ref[(size_t) slot * D + d] = f16_to_f32(ref_f16(raw[(size_t) cell * D + d]));
+        }
+    }
+    double worst = 0.0, worst_v = 0.0;
+    size_t at = 0;
+    for (int64_t bb = first; bb <= last; ++bb) {
+        float mean[D];
+        for (int d = 0; d < D; ++d) {
+            float sum = 0.0f;
+            for (int j = 0; j < R; ++j) {
+                const int64_t cell = bb * R + j;
+                sum += (cell >= p0) ? f16_to_f32(ref_f16(raw[(size_t) (cell - p0) * D + d]))
+                                    : tail_ref[(size_t) j * D + d];
+            }
+            mean[d] = 0.25f * sum;
+        }
+        double ss = 0.0;
+        for (int d = 0; d < D; ++d) ss += (double) mean[d] * (double) mean[d];
+        const float scale = 1.0f / std::sqrt((float) (ss / (double) D) + epsilon);
+        float values[D];
+        for (int d = 0; d < D; ++d) values[d] = scale * mean[d] * gamma[(size_t) d];
+
+        // pos_base is 0 in these cases, so rope_pos is simply R*b (and 0 for the first block when p0 == 0).
+        const int rope_pos = (p0 == 0 && bb == 0) ? 0 : int(R * bb);
+        for (int d = 0; d < D; ++d) {
+            float y = values[d];
+            if (d < ROT) {
+                const int pair = d % (ROT / 2);
+                const float theta_scale = std::pow(1e7f, -2.0f / ROT);
+                const float theta = (rope_pos == 0 ? 0 : float(rope_pos)) * std::pow(theta_scale, float(pair));
+                const float c = std::cos(theta), sn = std::sin(theta);
+                const float a = values[pair], z = values[(size_t) pair + ROT / 2];
+                y = (d < ROT / 2) ? (a * c - z * sn) : (a * sn + z * c);
+            }
+            const double dd = std::fabs((double) got_pool[(size_t) (bb * D + d)] - (double) y);
+            if (dd > worst) { worst = dd; worst_v = std::fabs((double) y); at = (size_t) (bb * D + d); }
+        }
+    }
+
+    const bool pass = worst < 2e-5;
+    std::printf("%-34s n %lld p0 %lld: pooled worst abs %.3e (|v|=%.3g at %zu) %s\n", name, (long long) n,
+                (long long) p0, worst, worst_v, at, pass ? "PASS" : "FAIL");
+    return pass ? 0 : 1;
+}
+
 }  // namespace
 
 int main() {
@@ -235,6 +343,13 @@ int main() {
     bad += run_case("qsa_indexer_append (12 steps)", 12, 64, 37);
     // A larger capacity: more pooled blocks than the steps, so untouched slots stay poisoned.
     bad += run_case("qsa_indexer_append (12 steps, cap 256)", 12, 256, 41);
+
+    // The BATCH form — the engine's default path.
+    bad += run_batch_case("qsa_indexer batch (p0=0, n=4)", 4, 0, 64, 53);
+    bad += run_batch_case("qsa_indexer batch (p0=0, n=12)", 12, 0, 64, 59);
+    // p0 > 0 reads its tail from an EARLIER call, so this runs one first: CUDA orders append_blocks
+    // before append_tail, leaving the tail for the next batch.
+    bad += run_batch_case("qsa_indexer batch (p0=5 after 5)", 8, 5, 64, 61, 5);
 
     std::printf("pack_qsa_indexer_append_vk_parity %s\n", bad ? "FAIL" : "PASS");
     return bad ? 1 : 0;
