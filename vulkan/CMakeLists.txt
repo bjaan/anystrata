@@ -379,6 +379,10 @@ strata_vk_kernel(gr_write SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels C
 strata_vk_kernel(gr_norm_rs SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_norm_rs.comp LAUNCHER src/pack/kernels/gr_norm_rs_vk.cpp)
 strata_vk_kernel(swiglu_interleaved SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP swiglu_interleaved.comp LAUNCHER src/pack/kernels/swiglu_interleaved_vk.cpp)
 strata_vk_kernel(kv_append SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP kv_append.comp LAUNCHER src/pack/kernels/kv_append_vk.cpp)
+strata_vk_kernel(gr_mix_r SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP gr_mix_r.comp LAUNCHER src/pack/kernels/gr_mix_r_vk.cpp)
+# Phase 7.1: gr_mix_r (kernels.cu:146) — gr_mix's sibling, REDOING the normalisation itself rather than reading
+# a stored xn: x = R[j] * rs[t*HC+c] * w[c*N+d], "bit for bit" per :156.  The multiplication ORDER is the
+# contract; folding rs and w together would diverge in the last bits.
 # Phase 7.1: kv_append (kernels.cu:2040) — write a prompt's K/V into the cache as fp16 OR int8-quantised.
 # dim3(T,2,8) with 64 threads; z encodes BOTH the group (z>>1) and K-vs-V (z&1).  TWO DIFFERENT ROW INDEXES:
 # the device pool is PAGED via the page table, the host/staging mirrors are contiguous.  21 bindings.
@@ -1188,7 +1192,8 @@ set(VK_PACK_PORTED_KERNELS
   strata_vk_kernel_gr_norm_rs
   strata_vk_kernel_route
   strata_vk_kernel_swiglu_interleaved
-  strata_vk_kernel_kv_append)
+  strata_vk_kernel_kv_append
+  strata_vk_kernel_gr_mix_r)
 target_link_libraries(anystrata-pack-vk PRIVATE
   ${VK_PACK_PORTED_KERNELS}
   strata_vk_pack_gemm
@@ -1526,6 +1531,14 @@ add_executable(pack_kv_append_vk_parity src/tests/pack_kv_append_vk_parity.cpp)
 target_include_directories(pack_kv_append_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(pack_kv_append_vk_parity PRIVATE strata_vk_kernel_kv_append strata_vk_runtime strata_vk_compat)
 add_test(NAME pack_kv_append_vk_parity COMMAND pack_kv_append_vk_parity)
+
+# Phase 7.1: gr_mix_r — the MULTIPLICATION ORDER (R, then rs, then w) is the contract per :156, and rs is
+# indexed per (token, stream) not per column; both differ by a known factor so a wrong order or index fails
+# loudly.  All four combinations of the three optional outputs are covered, each buffer poisoned first.
+add_executable(pack_gr_mix_r_vk_parity src/tests/pack_gr_mix_r_vk_parity.cpp)
+target_include_directories(pack_gr_mix_r_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(pack_gr_mix_r_vk_parity PRIVATE strata_vk_kernel_gr_mix_r strata_vk_runtime strata_vk_compat)
+add_test(NAME pack_gr_mix_r_vk_parity COMMAND pack_gr_mix_r_vk_parity)
 
 add_executable(ik2_conv4_vk_parity src/tests/ik2_conv4_vk_parity.cpp)
 target_include_directories(ik2_conv4_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
