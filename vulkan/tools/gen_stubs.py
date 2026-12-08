@@ -36,11 +36,12 @@ PORTED = {"s2_gemv", "dequant_s2", "native_quantize_q8_1", "native_mmvq", "nativ
           "native_qsa_indexer_append", "native_qsa_indexer_append_steps",
           "native_qsa_indexer_append_batch",   # all four modes share one shader (pc.mode)
           "ple_history_advance",              # the column shift; Qwen4's PLE path
-          "qsa_decode_attn_batch"}                # KV mode 0 (fp16) only; the other three refuse by name
+          "qsa_decode_attn_batch",             # KV mode 0 (fp16) only; the other three refuse by name
+          "qsa_block_scores"}                      # the indexer's warp kernel — what gfx1013 runs
 HOST_DEFINED = {"cvec", "native_mmvq_supported", "native_mmvq_ids_supported", "native_mmvq_il_supported",
                 # Phase 7.1: defined in qsa_prompt_attn_fallback.cpp to LOG and return false, so the
                 # caller's fallback runs.  A generated trap would collide AND would halt the process.
-                "qsa_prompt_attn_batch",
+                "qsa_prompt_attn_batch", "qsa_block_scores_tc",
                 # Phase 7.1: host-side capability/byte queries transcribed verbatim into missing.cpp.
                 "native_q8_1_bytes", "native_q8_1_il_bytes",
                 # Phase 7.1: the native-expert tier's capability/byte queries — pure host arithmetic

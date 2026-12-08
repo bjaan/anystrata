@@ -1,0 +1,94 @@
+// vulkan/src/pack/kernels/qsa_block_scores.comp — strata::kernels::qsa_block_scores: the indexer's block
+// scores, the WARP kernel.
+//
+// Line-by-line translation of src/kernels/cuda/qsa_select.cu:34 block_scores_kernel with its launcher at :1709.
+//
+// WHY THIS ONE MATTERS: prefill.cpp:3157 is written
+//     if (old_sel || !qsa_block_scores_tc(...)) qsa_block_scores(...);
+// and CUDA's _tc returns false on every non-NVIDIA target (qsa_select.cu:1828-1840: "any HIP card ... the default
+// keeps the warp kernel"). So the WARP kernel is what gfx1013 runs — it must be ported, not declined. The
+// tensor-core variant needs WMMA and stays unported; qsa_block_scores_tc returns false so this path is taken.
+//
+//   constexpr int IDX_DIM = 128, IDX_HEADS = 4, R = 4;  SCORE_WARPS = 8;
+//       -> Qwen4-35B-A3B's indexer MATCHES these exactly (measured: attention.indexer.key_length = 128,
+//          head_count = 4), so unlike most kernels here these are GEOMETRY-INDEPENDENT. CUDA still static_asserts
+//          them against kCompiledGeometry (:22); the launcher reproduces that check.
+//   const int64_t b = blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5);
+//       -> one WARP per block; 8 warps per workgroup, so the grid is ceil(max_blocks/8) by nq.
+//   if (b > n_bid || b >= max_blocks) return;
+//       -> n_bid comes from DEVICE memory (steps[kStepNBid]); a block past it returns at once.
+//   const float* key = (b == n_bid) ? dead : pooled + b * IDX_DIM;
+//       -> THE SPARE: the block index equal to n_bid reads `dead`, not the pool. That is the carry-forward slot
+//          the indexer's append writes, and reading the pool there would score a cell that does not exist yet.
+//   const float4 k4 = *(const float4*)(key + lane*4);  q = q_idx + qi*IDX_HEADS*IDX_DIM + lane*4;
+//       -> each lane holds FOUR of the 128 dimensions; 32 lanes cover all of them.
+//   for h in 0..IDX_HEADS-1: d = k4 . q4[h]; warp-reduce; score += max(d, 0)
+//       -> A ReLU ON EACH HEAD'S DOT before summing — `d > 0 ? d : 0`. Summing the raw dots instead would let a
+//          negative head cancel a positive one, which is a different score entirely.
+//   if (b == n_bid && n_kv % R != 0) score += 1e9f;
+//       -> AN INCOMPLETE FINAL BLOCK IS BOOSTED by 1e9 so it wins the top-k. Without it a partially filled block
+//          would rank below complete ones and never be selected.
+//   out[qi * max_blocks + b] = score;
+//       -> one score per (query, block), written by lane 0 only.
+#version 450
+
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+layout(local_size_x = 256) in;   // SCORE_WARPS*32 = 8 warps (qsa_select.cu:24)
+
+layout(std430, binding = 0) readonly buffer POOLED { float v[]; } bp;   // [max_blocks][IDX_DIM]
+layout(std430, binding = 1) readonly buffer DEAD { float v[]; } bd;     // [IDX_DIM] the spare
+layout(std430, binding = 2) readonly buffer QIDX { float v[]; } bq;     // [nq][IDX_HEADS][IDX_DIM]
+layout(std430, binding = 3) readonly buffer STEPS { int v[]; } bs;      // [nq][kStepCount]
+layout(std430, binding = 4) buffer OUT { float v[]; } bo;               // [nq][max_blocks]
+
+layout(push_constant) uniform PC {
+    uint max_blocks;
+    uint n_kv_mod_r;   // n_kv % R: nonzero means the final block is incomplete and gets the boost
+} pc;
+
+void main() {
+    const uint warp = gl_LocalInvocationID.x >> 5u;
+    const uint lane = gl_LocalInvocationID.x & 31u;
+    // vk::kernel_launch_sized_rw is 1-D only, so CUDA's dim3(ceil(max_blocks/8), nq) is flattened into x and BOTH
+    // dimensions are derived here. Reading gl_WorkGroupID.y would leave it permanently 0 — every group would score
+    // query 0 and queries 1..nq-1 would never be written, which is exactly what happened before this was fixed.
+    const uint groups_x = (pc.max_blocks + 7u) / 8u;
+    const uint qi = gl_WorkGroupID.x / groups_x;
+    const uint gx = gl_WorkGroupID.x % groups_x;
+
+    const int n_kv = bs.v[int(qi) * 4 + 1];   // kStepNKv
+    const int n_bid = bs.v[int(qi) * 4 + 2];  // kStepNBid
+
+    const uint b = gx * 8u + warp;
+    if (b > uint(n_bid) || b >= pc.max_blocks) return;
+
+    // THE SPARE: the block index equal to n_bid reads `dead`, not the pool.
+    const uint base = (b == uint(n_bid)) ? 0u : b * 128u;   // IDX_DIM
+    float k4[4];
+    for (int j = 0; j < 4; ++j) {
+        const uint idx = (b == uint(n_bid)) ? (lane * 4u + uint(j)) : (base + lane * 4u + uint(j));
+        k4[j] = (b == uint(n_bid)) ? bd.v[idx] : bp.v[idx];
+    }
+
+    float score = 0.0;
+    for (uint h = 0u; h < 4u; ++h) {   // IDX_HEADS
+        const uint qbase = (qi * 4u + h) * 128u + lane * 4u;   // IDX_DIM
+        float d = k4[0] * bq.v[qbase] + k4[1] * bq.v[qbase + 1u] + k4[2] * bq.v[qbase + 2u] +
+                  k4[3] * bq.v[qbase + 3u];
+        for (int o = 16; o > 0; o >>= 1) d += subgroupShuffleXor(d, o);
+        // A ReLU ON EACH HEAD'S DOT before summing: a negative head must not cancel a positive one.
+        score += (d > 0.0) ? d : 0.0;
+    }
+
+    if (lane == 0u) {
+        // An incomplete final block is boosted so it wins the top-k.
+        float result = score;
+        // CUDA reads n_kv from the steps array INSIDE the kernel and tests n_kv % R there (:58), so the
+        // remainder is derived here too rather than passed in — a launcher-side value would have to read
+        // device memory to be correct.
+        if (b == uint(n_bid) && (uint(n_kv) % 4u) != 0u) result += 1e9;
+        bo.v[int(qi) * pc.max_blocks + b] = result;
+    }
+}

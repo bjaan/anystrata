@@ -385,6 +385,9 @@ strata_vk_kernel(k_moe_combine SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kern
 strata_vk_kernel(qsa_indexer_append SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP qsa_indexer_append.comp LAUNCHER src/pack/kernels/qsa_indexer_append_vk.cpp)
 strata_vk_kernel(ple_history SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP ple_history.comp LAUNCHER src/pack/kernels/ple_history_vk.cpp)
 strata_vk_kernel(qsa_decode_attn SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP qsa_decode_attn.comp LAUNCHER src/pack/kernels/qsa_decode_attn_vk.cpp)
+strata_vk_kernel(qsa_block_scores SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels COMP qsa_block_scores.comp LAUNCHER src/pack/kernels/qsa_block_scores_vk.cpp)
+# Phase 7.1: qsa_block_scores — the indexer's WARP kernel, which is what gfx1013 runs: CUDA's _tc variant returns
+# false on every non-NVIDIA target (qsa_select.cu:1828-1840), so prefill.cpp:3157 falls through to this one.
 # Phase 7.1: qsa_decode_attn_batch, KV MODE 0 (fp16 pools) — the engine's DEFAULT configuration, since kv_q4
 # and kv_int8 both default to FALSE.  TWO LAUNCHES by pc.mode: the chunk kernel then the merge.  The other three
 # KV modes refuse by name.
@@ -802,7 +805,7 @@ target_link_libraries(strata_vk_kernel_gdn PUBLIC strata_vk_runtime strata_vk_co
 # stubs_gen.cpp on the archive so its definition wins — and gen_stubs.py lists it HOST_DEFINED so no trap
 # is generated for it.
 add_library(strata_vk_stubs STATIC src/engine/missing.cpp src/pack/qsa_prompt_attn_fallback.cpp
-          src/engine/stubs_gen.cpp)
+          src/pack/qsa_select_fallback.cpp src/engine/stubs_gen.cpp)
 target_include_directories(strata_vk_stubs PUBLIC
   ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/vulkan_compat
   ${STRATA_VK_GGML_DIR}/src)   # missing.cpp's byte tables include ggml-common.h (block_* structs)
@@ -1231,6 +1234,7 @@ set(VK_PACK_PORTED_KERNELS
   strata_vk_kernel_qsa_indexer_append
   strata_vk_kernel_ple_history
   strata_vk_kernel_qsa_decode_attn
+  strata_vk_kernel_qsa_block_scores
   strata_vk_kernel_gr_write_norm_rs
   strata_vk_kernel_gdn_rec)
 target_link_libraries(anystrata-pack-vk PRIVATE
@@ -1617,6 +1621,13 @@ add_executable(pack_qsa_decode_attn_vk_parity src/tests/pack_qsa_decode_attn_vk_
 target_include_directories(pack_qsa_decode_attn_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(pack_qsa_decode_attn_vk_parity PRIVATE strata_vk_kernel_qsa_decode_attn strata_vk_runtime strata_vk_compat strata_vk_stubs)
 add_test(NAME pack_qsa_decode_attn_vk_parity COMMAND pack_qsa_decode_attn_vk_parity)
+
+# Phase 7.1: qsa_block_scores — the indexer's warp kernel, EXACT (a sum of products with no transcendental).
+# The partial-block case exercises the +1e9 boost an incomplete final block gets.
+add_executable(pack_qsa_block_scores_vk_parity src/tests/pack_qsa_block_scores_vk_parity.cpp)
+target_include_directories(pack_qsa_block_scores_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(pack_qsa_block_scores_vk_parity PRIVATE strata_vk_kernel_qsa_block_scores strata_vk_runtime strata_vk_compat)
+add_test(NAME pack_qsa_block_scores_vk_parity COMMAND pack_qsa_block_scores_vk_parity)
 
 # Phase 7.1: gr_write_norm_rs — R starts NON-ZERO because the update is an FMA onto the EXISTING value; a
 # zeroed buffer would hide whether the port accumulates or assigns.  Both runtime strides (inj_ld, ldx) are
