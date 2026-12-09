@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iostream>
 #include <algorithm>
 #include <chrono>
 #include <thread>
@@ -1082,8 +1083,40 @@ void kernel_launch_sized_rw(const Kernel& k, int groups_x, const uint64_t* buffe
     std::lock_guard<std::mutex> alk(g_m);   // g_pieces is grown under g_m (Arena::alloc); with
                                             // deferred submits, launches now genuinely overlap
                                             // background arena growth - read pieces under the lock.
+    // Check for invalid offsets BEFORE processing any buffers
+    bool has_invalid_offset = false;
+    int invalid_buffer_idx = -1;
     for (int i = 0; i < n_buffers; i++) {
+        if (buffers[i] > 0xFFFFFFFFFFFFFF00ULL) {  // Likely negative/invalid
+            has_invalid_offset = true;
+            invalid_buffer_idx = i;
+            break;
+        }
+    }
+    
+    if (has_invalid_offset) {
+        std::cerr << "[KERNEL LAUNCH ERROR] Kernel '" << impl.name 
+                  << "' has invalid offset in buffer " << invalid_buffer_idx 
+                  << ": " << buffers[invalid_buffer_idx] << std::endl;
+        std::cerr << "[KERNEL LAUNCH ERROR] This looks like a negative value interpreted as unsigned!" << std::endl;
+        
+        // Print all buffers for debugging
+        for (int i = 0; i < n_buffers; i++) {
+            std::cerr << "[KERNEL LAUNCH ERROR]   Buffer " << i << ": off=" 
+                      << buffers[i] << ", size=" << sizes[i] << std::endl;
+        }
+    }
+    
+    for (int i = 0; i < n_buffers; i++) {
+        std::cerr << "[PIECE_OF DEBUG] Kernel '" << impl.name 
+                  << "' Buffer " << i << ": off=" << buffers[i] 
+                  << ", size=" << sizes[i] << std::endl;
+        
         uint64_t po; VkBuffer pb = piece_of(buffers[i], sizes[i], po);
+        
+        std::cerr << "[PIECE_OF DEBUG]   Result: pb=" << (void*)pb 
+                  << ", piece_off=" << po << std::endl;
+        
         if (!pb) {
             std::string pieces = "pieces:";
             for (auto& p : g_pieces)

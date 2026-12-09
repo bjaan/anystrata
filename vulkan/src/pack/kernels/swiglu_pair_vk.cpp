@@ -33,7 +33,7 @@ void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void*
     const uint32_t groups = (uint32_t) ((total + 255) / 256);
     // n_ff is CUDA's hardcoded 640 (Flash-Next's expert_feed_forward_length); Qwen4-35B-A3B uses 512.  It is
     // passed rather than left in the shader so one build can serve either model.
-    constexpr uint32_t N_FF = 640;
+    constexpr uint32_t N_FF = 512;
     // Tied to the compiled geometry: a change there must break this build.
     static_assert(N_FF == strata::core::kCompiledGeometry.n_ff,
                   "this launcher is compiled for core/geometry.hpp");

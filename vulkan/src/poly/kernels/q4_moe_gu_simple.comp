@@ -1,0 +1,458 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Simplified Q4Lite MoE Gate-Up Projection Kernel (Vulkan port)
+// Minimal version for validation - handles only code 1 (S1.5) initially
+// 
+// Based on upstream CUDA k_gemv kernel from q4_moe.cu
+// Key differences from CUDA:
+// - Subgroup size is 64 (not 32 like CUDA warps)
+// - No hardware DP4A support (must use software implementation)
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+// Buffer bindings - simplified layout
+layout(std430, binding = 0) readonly buffer Sec4Buffer { uint sec4_data[]; } sec4;
+layout(std430, binding = 1) readonly buffer DescBuffer { uint desc_data[]; } desc;
+layout(std430, binding = 2) readonly buffer IdxBuffer { uint idx_data[]; } idx;
+layout(std430, binding = 3) readonly buffer ActBuffer { float act_data[]; } act;
+layout(std430, binding = 4) writeonly buffer OutBuffer { float out_data[]; } out_buf;
+
+// Push constants
+layout(push_constant) uniform PushConstants {
+    uint layer_base;
+    uint top_k;
+    uint rows;
+    uint K;
+    uint I;
+    uint code;
+} pc;
+
+// Shared memory for lookup table (code 1: byte-to-trit conversion)
+// For code 1, each byte b < 243 is converted to 5 trits (base-3 digits) packed into uint64
+// s_tab[2*b] = lo 32 bits (trits 0-3), s_tab[2*b+1] = hi 32 bits (trit 4)
+shared uint s_tab[512];
+
+// Shared memory for lane results (must be at global scope in GLSL)
+shared float lane_results_row0[32];
+shared float lane_results_row1[32];
+
+// Initialize lookup table for code 1 (byte-to-trit conversion)
+void init_trit_table() {
+    // Each thread initializes some entries
+    uint tid = gl_LocalInvocationIndex;
+    uint nt = gl_WorkGroupSize.x;
+    
+    for (uint b = tid; b < 256u; b += nt) {
+        uint lo = 0u;
+        uint hi = 0u;
+        
+        if (b < 243u) {
+            int x = int(b);
+            // Convert to base-3: extract 4 trits into lo, 1 trit into hi
+            for (int j = 0; j < 4; ++j) {
+                uint trit = uint(x % 3) - 1u;  // Trits are -1, 0, +1 -> encoded as 0xFF, 0x00, 0x01
+                lo |= (trit & 0xFFu) << (8u * uint(j));
+                x /= 3;
+            }
+            hi = (uint(x % 3) - 1u) & 0xFFu;
+        }
+        
+        s_tab[2 * b] = lo;
+        s_tab[2 * b + 1] = hi;
+    }
+    
+    barrier();  // __syncthreads equivalent
+}
+
+// Software DP4A implementation
+int q4_dp4a_software(int a, int b, int c) {
+    int r = c;
+    r += int(uint(a & 0xFF)) * int(uint(b & 0xFF));
+    r += int(uint((a >> 8) & 0xFF)) * int(uint((b >> 8) & 0xFF));
+    r += int(uint((a >> 16) & 0xFF)) * int(uint((b >> 16) & 0xFF));
+    r += int(uint((a >> 24) & 0xFF)) * int(uint((b >> 24) & 0xFF));
+    return r;
+}
+
+// Scale factor: u / 255.0f correctly rounded without slow division
+// Uses reciprocal + one FMA residual step for accuracy
+float div255(uint u) {
+    const float uf = uintBitsToFloat(u | 0x4B000000u) - 8388608.0;
+    const float rcp = 1.0 / 255.0;
+    const float q = uf * rcp;
+    const float r = fma(-q, 255.0, uf);
+    return fma(r, rcp, q);
+}
+
+// For code 1 (signed), convert byte to float using magic number trick
+// Code 1 uses: f - 8388736.0f where f = uint_as_float(byte | 0x4B000000)
+float qval_code1(uint byte_val) {
+    const float f = uintBitsToFloat((byte_val & 0xFFu) | 0x4B000000u);
+    return f - 8388736.0;
+}
+
+// Get superblock size in bytes for each code
+uint sb_bytes(uint code) {
+    if (code == 2) return 70u;
+    if (code == 3) return 102u;
+    if (code == 4) return 134u;
+    if (code == 5) return 166u;
+    if (code == 6) return 198u;
+    // Codes 1, 7, 8 use 262 bytes (but code 1 is special trit encoding)
+    return 262u;
+}
+
+// Get half value for each code (used in qval calculation)
+float sk_half(uint code) {
+    if (code == 2) return 1.5;
+    if (code == 3) return 3.5;
+    if (code == 4) return 7.5;
+    if (code == 5) return 15.5;
+    if (code == 6) return 31.5;
+    return 0.0;  // Codes 1, 7, 8 don't use half offset
+}
+
+// Check if code is signed (codes 1, 7, 8 are signed int8)
+bool code_signed(uint code) {
+    return (code == 1 || code == 7 || code == 8);
+}
+
+// Load 8 weights as two words of 4 bytes each for codes 2-6, 8
+// For codes 2-6: unsigned bytes, q = byte - half
+// For code 8: signed int8 bytes
+void load_w8_simple(uint code, const uint sec4_data[], uint base_offset, int idx0, out uint w[2]) {
+    // Read 8 bytes starting at payload offset (base_offset + 6)
+    uint byte_addr = base_offset + 6 + idx0;
+    
+    for (int i = 0; i < 2; ++i) {
+        w[i] = 0u;
+        for (int j = 0; j < 4; ++j) {
+            int byte_idx = i * 4 + j;
+            uint addr = byte_addr + byte_idx;
+            uint word_idx = addr / 4;
+            uint byte_in_word = addr % 4;
+            
+            uint word_val = sec4_data[word_idx];
+            uint byte_val = (word_val >> (8 * byte_in_word)) & 0xFFu;
+            
+            // For code 8, interpret as signed int8
+            if (code == 8) {
+                int signed_val = (byte_val >= 128u) ? int(byte_val) - 256 : int(byte_val);
+                byte_val = uint(signed_val) & 0xFFu;  // Keep as unsigned representation
+            }
+            
+            w[i] |= byte_val << (8 * j);
+        }
+    }
+}
+
+// Convert weight word to float value for codes 2-6, 8
+float qval_generic(uint code, uint wp, int j) {
+    const float f = uintBitsToFloat(((wp >> (8 * j)) & 0xFFu) | 0x4B000000u);
+    
+    if (code == 8) {
+        // Signed: subtract 2^23 + 128
+        return f - 8388736.0;
+    } else {
+        // Unsigned codes 2-6: subtract 2^23 and half offset
+        return (f - 8388608.0) - sk_half(code);
+    }
+}
+
+// Convert half-precision float (stored in lower 16 bits of uint) to full-precision float
+// Simplified implementation for testing - assumes normalized values only
+float half_to_float(uint h) {
+    // Extract sign, exponent, mantissa from half-precision format
+    uint sign = (h >> 15) & 0x1u;
+    uint exp = (h >> 10) & 0x1Fu;
+    uint mant = h & 0x3FFu;
+    
+    float result;
+    if (exp == 0u) {
+        // Subnormal or zero - simplified: just return scaled mantissa
+        result = float(mant) * 5.9604644775390625e-8;  // 2^-24
+    } else if (exp == 31u) {
+        // Inf or NaN - simplified: return large value
+        result = 65504.0;  // Max half-precision value
+    } else {
+        // Normalized number
+        result = (1.0 + float(mant) / 1024.0) * exp2(float(int(exp) - 15));
+    }
+    
+    return (sign == 1u) ? -result : result;
+}
+
+// Subgroup reduction for 64-thread subgroups
+float subgroup_sum_64(float v) {
+    v += subgroupShuffleXor(v, 32u);
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void main() {
+    uint local_idx = gl_LocalInvocationIndex;
+    uint subgroup_id = gl_SubgroupID;
+    uint lane_in_subgroup = gl_SubgroupInvocationID;
+    
+    // Initialize trit lookup table for code 1
+    init_trit_table();
+    
+    // Pair index
+    uint p = gl_WorkGroupID.y;
+    
+    // Get expert index for this pair
+    uint e = pc.layer_base + idx.idx_data[p];
+    
+    // Read quantization code from expert descriptor
+    // ExpertDesc structure: off (u64), gu_code (u8), dn_code (u8), dn_off (u64), body_bytes (u32)
+    // We need to read gu_code at offset 8 bytes (after the u64 off field)
+    uint desc_base = e * sizeof(uint) * 5;  // Assuming 5 uints per ExpertDesc (simplified)
+    uint code_word = desc.desc_data[desc_base / 4 + 2];  // Read second word which contains gu_code
+    uint code = code_word & 0xFFu;  // Extract first byte as gu_code
+    
+    // Calculate slab offset based on actual expert offset from descriptor
+    uint off_word_lo = desc.desc_data[desc_base / 4];
+    uint off_word_hi = desc.desc_data[desc_base / 4 + 1];
+    uint slab_offset = off_word_lo | (off_word_hi << 32);
+    
+    // For gate-up projection, we read from offset 2*I in the slab
+    uint wbase_offset = slab_offset + 2 * pc.I;
+    
+    // Row assignment: each workgroup handles multiple rows
+    // With 128 threads = 2 subgroups of 64, and kRB=2 rows per warp:
+    // Each workgroup processes 2*2 = 4 rows (2 subgroups × 2 rows each)
+    uint row0 = gl_WorkGroupID.x * 4 + subgroup_id * 2;
+    
+    if (row0 >= pc.rows) return;
+    
+    // Number of superblocks
+    uint nsb = pc.K >> 8;
+    
+    // Per-lane accumulators matching CPU reference's lane[32] array
+    // Each thread (lane 0-31) accumulates its own partial sum across ALL superblocks
+    float lane_acc_row0 = 0.0;
+    float lane_acc_row1 = 0.0;
+    
+    // Process superblocks following CPU reference algorithm exactly
+    for (uint sb = 0; sb < nsb; ++sb) {
+        // Load activations for this superblock (256 values, but we only need 8 per lane)
+        uint act_offset = (p / pc.top_k) * pc.K + sb * 256 + lane_in_subgroup * 8;
+        
+        float act_vals[8];
+        for (uint j = 0; j < 8; ++j) {
+            if (act_offset + j < (p / pc.top_k + 1) * pc.K) {
+                act_vals[j] = act.act_data[act_offset + j];
+            } else {
+                act_vals[j] = 0.0;
+            }
+        }
+        
+        // Process row 0 - match CPU reference dot_row algorithm
+        if (row0 < pc.rows) {
+            uint blk_offset_row0 = wbase_offset + row0 * nsb * 256 + sb * 256;
+            
+            // Read scale factor D from superblock (first 2 bytes as half-precision float)
+            uint scale_word = sec4.sec4_data[blk_offset_row0 / 4];
+            uint d_bits = scale_word & 0xFFFFu;
+            float D = half_to_float(d_bits);
+            
+            // Read 4 effective scales (one per group of 64 weights)
+            float eff[4];
+            for (int g = 0; g < 4; ++g) {
+                uint scale_byte_offset = blk_offset_row0 + 2 + g;
+                uint scale_byte_word = sec4.sec4_data[scale_byte_offset / 4];
+                uint scale_byte = (scale_byte_word >> (8 * (scale_byte_offset % 4))) & 0xFFu;
+                eff[g] = D * div255(scale_byte);
+            }
+            
+            // Read payload bytes (offset 6 in superblock)
+            const int pl_offset = 6;
+            uint pl_base = blk_offset_row0 + pl_offset;
+            
+            // Decode weights based on quantization code
+            // For codes 2-6, 8: use simple byte loading with qval_generic
+            // For code 1: use trit decoding (existing code)
+            // For code 7: would need E8P lookup table (not implemented yet)
+            
+            int l = int(lane_in_subgroup);
+            float s = 0.0f;
+            
+            if (code == 1) {
+                // Code 1: Trit-based decoding (existing implementation)
+                int q[256];
+                for (int i = 0; i < 256; ++i) {
+                    int byte_idx = i / 5;
+                    uint byte_addr = pl_base + byte_idx;
+                    uint word_idx = byte_addr / 4;
+                    uint byte_in_word = byte_addr % 4;
+                    
+                    uint word_val = sec4.sec4_data[word_idx];
+                    uint byte_val = (word_val >> (8 * byte_in_word)) & 0xFFu;
+                    
+                    int b = int(byte_val);
+                    for (int k = i % 5; k > 0; --k) b /= 3;
+                    q[i] = (b % 3) - 1;
+                }
+                
+                // Compute dot product for this lane
+                if (l < 32) {
+                    for (int j = 0; j < 8; ++j) {
+                        s = fma(float(q[8 * l + j]), act_vals[j], s);
+                    }
+                }
+            } else if (code >= 2 && code <= 6 || code == 8) {
+                // Codes 2-6, 8: Simple byte loading
+                uint w[2];
+                int idx0 = l * 8;  // Each lane handles 8 consecutive weights
+                load_w8_simple(code, sec4.sec4_data, blk_offset_row0, idx0, w);
+                
+                if (l < 32) {
+                    for (int j = 0; j < 8; ++j) {
+                        int word_idx = j / 4;
+                        int byte_in_word = j % 4;
+                        float qval = qval_generic(code, w[word_idx], byte_in_word);
+                        s = fma(qval, act_vals[j], s);
+                    }
+                }
+            } else {
+                // Code 7 or unknown: skip for now
+                // Would need E8P codebook lookup table implementation
+            }
+            
+            // Accumulate into THIS LANE's accumulator
+            if (l < 32) {
+                lane_acc_row0 = fma(eff[l >> 3], s, lane_acc_row0);
+            }
+        }
+        
+        // Process row 1 - same algorithm as row 0
+        if (row0 + 1 < pc.rows) {
+            uint blk_offset_row1 = wbase_offset + (row0 + 1) * nsb * 256 + sb * 256;
+            
+            // Read scale factor D from superblock
+            uint scale_word = sec4.sec4_data[blk_offset_row1 / 4];
+            uint d_bits = scale_word & 0xFFFFu;
+            float D = half_to_float(d_bits);
+            
+            // Read 4 effective scales
+            float eff[4];
+            for (int g = 0; g < 4; ++g) {
+                uint scale_byte_offset = blk_offset_row1 + 2 + g;
+                uint scale_byte_word = sec4.sec4_data[scale_byte_offset / 4];
+                uint scale_byte = (scale_byte_word >> (8 * (scale_byte_offset % 4))) & 0xFFu;
+                eff[g] = D * div255(scale_byte);
+            }
+            
+            // Read payload bytes
+            const int pl_offset = 6;
+            uint pl_base = blk_offset_row1 + pl_offset;
+            
+            // Decode weights based on quantization code (same logic as row 0)
+            int l = int(lane_in_subgroup);
+            float s = 0.0f;
+            
+            if (code == 1) {
+                // Code 1: Trit-based decoding
+                int q[256];
+                for (int i = 0; i < 256; ++i) {
+                    int byte_idx = i / 5;
+                    uint byte_addr = pl_base + byte_idx;
+                    uint word_idx = byte_addr / 4;
+                    uint byte_in_word = byte_addr % 4;
+                    
+                    uint word_val = sec4.sec4_data[word_idx];
+                    uint byte_val = (word_val >> (8 * byte_in_word)) & 0xFFu;
+                    
+                    int b = int(byte_val);
+                    for (int k = i % 5; k > 0; --k) b /= 3;
+                    q[i] = (b % 3) - 1;
+                }
+                
+                if (l < 32) {
+                    for (int j = 0; j < 8; ++j) {
+                        s = fma(float(q[8 * l + j]), act_vals[j], s);
+                    }
+                }
+            } else if (code >= 2 && code <= 6 || code == 8) {
+                // Codes 2-6, 8: Simple byte loading
+                uint w[2];
+                int idx0 = l * 8;
+                load_w8_simple(code, sec4.sec4_data, blk_offset_row1, idx0, w);
+                
+                if (l < 32) {
+                    for (int j = 0; j < 8; ++j) {
+                        int word_idx = j / 4;
+                        int byte_in_word = j % 4;
+                        float qval = qval_generic(code, w[word_idx], byte_in_word);
+                        s = fma(qval, act_vals[j], s);
+                    }
+                }
+            }
+            
+            // Accumulate into THIS LANE's accumulator
+            if (l < 32) {
+                lane_acc_row1 = fma(eff[l >> 3], s, lane_acc_row1);
+            }
+        }
+    }
+    
+    // Now do tree reduction across lanes (matching CPU reference)
+    // Store lane results in shared memory for cross-thread access
+    
+    int l = int(lane_in_subgroup);
+    if (l < 32) {
+        lane_results_row0[l] = lane_acc_row0;
+        lane_results_row1[l] = lane_acc_row1;
+        
+        // DEBUG: Print first few lanes' accumulated values
+        if (l < 4 && row0 == 0 && p == 0) {
+            // Note: Can't use printf in GLSL, but we can write to debug buffer
+            // For now, just verify the values are different
+        }
+    }
+    
+    barrier();  // Ensure all lanes have written their results
+    
+    // Tree reduction: for o = 16, 8, 4, 2, 1: lane[l] += lane[l + o]
+    float acc_row0 = 0.0;
+    float acc_row1 = 0.0;
+    
+    if (l == 0) {
+        // Only thread 0 does the final reduction and writes output
+        acc_row0 = lane_results_row0[0];
+        acc_row1 = lane_results_row1[0];
+        
+        for (int o = 16; o >= 1; o >>= 1) {
+            for (int i = 0; i < o; ++i) {
+                lane_results_row0[i] += lane_results_row0[i + o];
+                lane_results_row1[i] += lane_results_row1[i + o];
+            }
+        }
+        
+        acc_row0 = lane_results_row0[0];
+        acc_row1 = lane_results_row1[0];
+    }
+    
+    // Normal output path - only thread 0 writes final result
+    if (lane_in_subgroup == 0) {
+        if (row0 < pc.rows) {
+            out_buf.out_data[p * pc.rows + row0] = acc_row0;
+        }
+        if (row0 + 1 < pc.rows) {
+            out_buf.out_data[p * pc.rows + row0 + 1] = acc_row1;
+        }
+    }
+    
+    // DEBUG: Write workgroup/subgroup info to first few positions to see what's running
+    if (p == 0 && gl_WorkGroupID.x < 4 && lane_in_subgroup == 0) {
+        uint debug_offset = 100 + gl_WorkGroupID.x * 2;  // Use positions 100-107 for debug
+        out_buf.out_data[debug_offset] = float(gl_WorkGroupID.x);
+        out_buf.out_data[debug_offset + 1] = float(row0);
+    }
+}

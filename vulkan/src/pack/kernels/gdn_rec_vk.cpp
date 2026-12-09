@@ -42,7 +42,7 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
     if (T <= 0) return;
     (void) stream;
     // CUDA's constants, not parameters: kernels.cu:23 declares S=128, HK=16, HV=48, C=10240.
-    constexpr uint32_t S = 128, HK = 16, HV = 48, C = 10240;
+    constexpr uint32_t S = 128, HK = 16, HV = 32, C = 8192;
     // Tied to the compiled geometry: a change there must break this build.
     static_assert(S == strata::core::kCompiledGeometry.ssm_state_size && HK == strata::core::kCompiledGeometry.ssm_k_heads && HV == strata::core::kCompiledGeometry.ssm_v_heads && C == strata::core::kCompiledGeometry.ssm_conv_channels, "this launcher is compiled for core/geometry.hpp");
     constexpr uint32_t CB = 32, RG = 4;             // kernels.cu:423, :484

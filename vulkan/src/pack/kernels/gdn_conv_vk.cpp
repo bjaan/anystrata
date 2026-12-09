@@ -36,7 +36,7 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
     if (T <= 0) return;
     (void) stream;
     // CUDA's constants, not parameters: kernels.cu:23 declares C = 10240 and S = 128.
-    constexpr uint32_t C = 10240, S = 128;
+    constexpr uint32_t C = 8192, S = 128;
     // Tied to the compiled geometry: a change there must break this build.
     static_assert(C == strata::core::kCompiledGeometry.ssm_conv_channels && S == strata::core::kCompiledGeometry.ssm_state_size, "this launcher is compiled for core/geometry.hpp");
 

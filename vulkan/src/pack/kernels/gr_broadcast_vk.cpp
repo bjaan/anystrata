@@ -26,7 +26,7 @@ void gr_broadcast(const float* e, float* R, int64_t T, void* stream) {
     if (T <= 0) return;
     (void) stream;
     // CUDA's constants, not parameters: kernels.cu:22 declares N = 2560 and HC = 4, so D = N*HC.
-    constexpr uint32_t N = 2560, HC = 4;
+    constexpr uint32_t N = 2048, HC = 4;
     // Tied to the compiled geometry the way 11 CUDA files do: a change there must break
     // this build rather than leave the kernel computing the wrong extent.
     static_assert(N == strata::core::kCompiledGeometry.n_embd && HC == strata::core::kCompiledGeometry.hc, "this launcher is compiled for core/geometry.hpp");

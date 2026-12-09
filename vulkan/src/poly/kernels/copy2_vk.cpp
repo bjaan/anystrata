@@ -26,17 +26,37 @@ namespace {
 
 bool is_device(const void* p) {
     const uint64_t o = strata_vk_compat::off(p);
-    return o < strata::vk::Arena::instance().used();   // an arena offset (bias already stripped)
+    const uint64_t used = strata::vk::Arena::instance().used();
+    const bool result = o < used;
+    
+    // Debug logging for first few calls
+    static int debug_count = 0;
+    if (debug_count < 10) {
+        std::cerr << "[IS_DEVICE DEBUG] p=" << p 
+                  << ", offset=" << o 
+                  << ", arena_used=" << used 
+                  << ", result=" << result << std::endl;
+        debug_count++;
+    }
+    
+    return result;   // an arena offset (bias already stripped)
 }
 }  // namespace
 
 void copy2(const void* x0, void* y0, int n0, const void* x1, void* y1, int n1, void* stream) {
+    std::cerr << "[COPY2 DEBUG] Entry: n0=" << n0 << ", n1=" << n1 << std::endl;
+    std::cerr << "[COPY2 DEBUG]   x0=" << x0 << ", y0=" << y0 
+              << ", x1=" << x1 << ", y1=" << y1 << std::endl;
+    
     if (n0 < 0 || n1 < 0) throw std::runtime_error("copy2: negative element count");
     const bool live0 = n0 > 0, live1 = n1 > 0;
     if (!live0 && !live1) return;
 
     const bool dev0 = live0 && is_device(x0) && is_device(y0);
     const bool dev1 = live1 && is_device(x1) && is_device(y1);
+    
+    std::cerr << "[COPY2 DEBUG]   dev0=" << dev0 << ", dev1=" << dev1 
+              << ", live0=" << live0 << ", live1=" << live1 << std::endl;
 
     if ((dev0 || !live0) && (dev1 || !live1)) {
         // every live pair is arena-side: one dispatch, the CUDA kernel's exact two-range mapping.
@@ -57,21 +77,55 @@ void copy2(const void* x0, void* y0, int n0, const void* x1, void* y1, int n1, v
     }
 
     // any pair mixing host memory: staged per-pair copies (correct through the piece chain).
+    std::cerr << "[COPY2 DEBUG] Taking staged copy path" << std::endl;
     auto pair = [&](const void* x, void* y, int n) {
         if (n <= 0) return;
         const size_t bytes = (size_t)n * 4;
         const bool dx = is_device(x), dy = is_device(y);
+        
+        std::cerr << "[COPY2 PAIR DEBUG] x=" << x << ", y=" << y 
+                  << ", n=" << n << ", bytes=" << bytes
+                  << ", dx=" << dx << ", dy=" << dy << std::endl;
+        
         if (dx && dy) {    // D2D through a host scratch (y is a device pointer: never a memcpy target)
+            std::cerr << "[COPY2 PAIR DEBUG]   D2D path" << std::endl;
             std::vector<uint8_t> scratch(bytes);
             vk::copy_d2h(scratch.data(), (void*)(uintptr_t)strata_vk_compat::off(x), bytes, stream);
             vk::copy_h2d((void*)(uintptr_t)strata_vk_compat::off(y), scratch.data(), bytes, stream);
         }
-        else if (dx)       vk::copy_d2h(y, (void*)(uintptr_t)strata_vk_compat::off(x), bytes, stream);
-        else if (dy)       vk::copy_h2d((void*)(uintptr_t)strata_vk_compat::off(y), x, bytes, stream);
-        else               std::memcpy(y, x, bytes);
+        else if (dx) {
+            const uint64_t src_offset = strata_vk_compat::off(x);
+            std::cerr << "[COPY2 PAIR DEBUG]   D2H path" << std::endl;
+            std::cerr << "[COPY2 PAIR DEBUG]     x=" << x 
+                      << " -> offset=" << src_offset 
+                      << ", y=" << y 
+                      << ", bytes=" << bytes << std::endl;
+            
+            // Validate the offset before using it
+            // Allow up to 16 GB for large VRAM allocations (BC-250 has ~10 GB device local)
+            if (src_offset > 0x400000000ULL) {  // 16 GB sanity check
+                std::cerr << "[COPY2 ERROR] Invalid device offset: " << src_offset << std::endl;
+                throw std::runtime_error("copy2: invalid device offset");
+            }
+            
+            // Convert offset back to proper device pointer using wrap()
+            void* src_ptr = strata_vk_compat::wrap(src_offset);
+            std::cerr << "[COPY2 PAIR DEBUG]     wrapped src_ptr=" << src_ptr << std::endl;
+            
+            vk::copy_d2h(y, src_ptr, bytes, stream);
+        }
+        else if (dy) {
+            std::cerr << "[COPY2 PAIR DEBUG]   H2D path" << std::endl;
+            vk::copy_h2d((void*)(uintptr_t)strata_vk_compat::off(y), x, bytes, stream);
+        }
+        else {
+            std::cerr << "[COPY2 PAIR DEBUG]   memcpy path" << std::endl;
+            std::memcpy(y, x, bytes);
+        }
     };
     pair(x0, y0, n0);
     pair(x1, y1, n1);
+    std::cerr << "[COPY2 DEBUG] Staged copies complete" << std::endl;
 }
 
 }  // namespace strata::poly

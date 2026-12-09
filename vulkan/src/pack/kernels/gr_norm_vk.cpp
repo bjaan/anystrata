@@ -31,7 +31,7 @@ void gr_norm(const float* R, const float* w_norm, float eps, float* xn, uint16_t
     if (T <= 0) return;
     (void) stream;
     // CUDA's constants, not parameters: kernels.cu:22 declares N = 2560 and HC = 4.
-    constexpr uint32_t N = 2560, HC = 4;
+    constexpr uint32_t N = 2048, HC = 4;
     // Tied to the compiled geometry the way 11 CUDA files do: a change there must break
     // this build rather than leave the kernel computing the wrong extent.
     static_assert(N == strata::core::kCompiledGeometry.n_embd && HC == strata::core::kCompiledGeometry.hc, "this launcher is compiled for core/geometry.hpp");

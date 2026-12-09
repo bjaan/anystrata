@@ -1,0 +1,29 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Simple test shader to validate subgroup operations on BC-250
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer OutputBuffer { float out_data[]; } out_buf;
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    
+    // Test subgroup shuffle with 64-thread subgroups
+    float val = float(tid);
+    
+    // Reduce across subgroup (64 threads)
+    val += subgroupShuffleXor(val, 32u);
+    val += subgroupShuffleXor(val, 16u);
+    val += subgroupShuffleXor(val, 8u);
+    val += subgroupShuffleXor(val, 4u);
+    val += subgroupShuffleXor(val, 2u);
+    val += subgroupShuffleXor(val, 1u);
+    
+    // Write result (only first thread in each subgroup)
+    if (tid == 0) {
+        out_buf.out_data[gl_WorkGroupID.x] = val;
+    }
+}

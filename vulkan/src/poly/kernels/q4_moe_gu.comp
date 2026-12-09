@@ -1,0 +1,163 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Q4Lite MoE Gate-Up Projection Kernel (Vulkan port)
+// Based on upstream CUDA k_gemv kernel from q4_moe.cu
+// 
+// Key differences from CUDA:
+// - Subgroup size is 64 (not 32 like CUDA warps)
+// - No hardware DP4A support (must use software implementation)
+// - Different memory layout conventions
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+// Buffer bindings
+layout(std430, binding = 0) readonly buffer Sec4Buffer { uint sec4_data[]; } sec4;
+layout(std430, binding = 1) readonly buffer DescBuffer { uvec2 desc_data[]; } desc;  // ExpertDesc as pairs of uint32
+layout(std430, binding = 2) readonly buffer IdxBuffer { uint idx_data[]; } idx;
+layout(std430, binding = 3) readonly buffer ActBuffer { float act_data[]; } act;
+layout(std430, binding = 4) writeonly buffer OutBuffer { float out_data[]; } out_buf;
+
+// Push constants
+layout(push_constant) uniform PushConstants {
+    uint layer_base;
+    uint top_k;
+    uint rows;
+    uint K;
+    uint I;
+    uint code;  // Quantization code (1-8)
+} pc;
+
+// Shared memory for lookup table
+shared uint s_tab[512];
+
+// Software DP4A implementation (since BC-250 doesn't support hardware DP4A)
+int q4_dp4a_software(int a, int b, int c) {
+    int r = c;
+    // Extract bytes and cast to signed 8-bit integers using bit manipulation
+    // Mask with 0xFF to get unsigned byte, then sign-extend if needed
+    r += int(uint(a & 0xFF)) * int(uint(b & 0xFF));
+    r += int(uint((a >> 8) & 0xFF)) * int(uint((b >> 8) & 0xFF));
+    r += int(uint((a >> 16) & 0xFF)) * int(uint((b >> 16) & 0xFF));
+    r += int(uint((a >> 24) & 0xFF)) * int(uint((b >> 24) & 0xFF));
+    return r;
+}
+
+// Subgroup reduction for 64-thread subgroups (different from CUDA's 32-thread warps!)
+float subgroup_sum_64(float v) {
+    v += subgroupShuffleXor(v, 32u);
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+// Extract expert description (offset and codes)
+// ExpertDesc structure: {off_low, off_high, gu_code, dn_code, dn_off_low, dn_off_high, body_bytes}
+struct ExpertDesc {
+    uint off_low;
+    uint off_high;
+    uint gu_code;
+    uint dn_code;
+    uint dn_off_low;
+    uint dn_off_high;
+    uint body_bytes;
+};
+
+ExpertDesc get_expert_desc(uint e) {
+    // Each ExpertDesc is 28 bytes, but we store as pairs of uint32 for alignment
+    // Adjust based on actual layout in the GGUF file
+    uint base = e * 7;  // 7 uint32s per ExpertDesc
+    
+    // Access buffer elements individually to avoid vector assignment issues
+    ExpertDesc d;
+    d.off_low = desc.desc_data[base];
+    d.off_high = desc.desc_data[base + 1u];
+    d.gu_code = desc.desc_data[base + 2u];
+    d.dn_code = desc.desc_data[base + 3u];
+    d.dn_off_low = desc.desc_data[base + 4u];
+    d.dn_off_high = desc.desc_data[base + 5u];
+    d.body_bytes = desc.desc_data[base + 6u];
+    return d;
+}
+
+// Convert uint64 to two uint32s for GLSL compatibility
+void split_uint64(uint64_t val, out uint low, out uint high) {
+    low = uint(val & 0xFFFFFFFF);
+    high = uint((val >> 32) & 0xFFFFFFFF);
+}
+
+void main() {
+    uint local_idx = gl_LocalInvocationIndex;
+    uint subgroup_id = gl_SubgroupID;
+    uint lane_in_subgroup = gl_SubgroupInvocationID;
+    
+    // Pair index (p = token * top_k + slot)
+    uint p = gl_WorkGroupID.y;
+    
+    // Get expert index for this pair
+    uint e = pc.layer_base + idx.idx_data[p];
+    
+    // Get expert description
+    ExpertDesc d = get_expert_desc(e);
+    
+    // Calculate slab offset (simplified - assumes no tiering)
+    // Combine high and low parts into a single offset (assuming it fits in uint)
+    uint slab_offset = d.off_low;  // Simplified: assume offset fits in 32 bits
+    // TODO: Handle 64-bit offsets properly if needed
+    
+    // For gate-up projection, we read from offset 2*I in the slab
+    uint wbase_offset = slab_offset + 2 * pc.I;
+    
+    // Row assignment: each subgroup handles multiple rows
+    // CUDA uses: row0 = (blockIdx.x * 4 + warp) * kRB where kRB=2
+    // Vulkan equivalent with 64-thread subgroups:
+    uint rows_per_subgroup = 2;  // kRB constant
+    uint row0 = (gl_WorkGroupID.x * 2 + subgroup_id) * rows_per_subgroup;
+    
+    if (row0 >= pc.rows) return;
+    
+    // Number of superblocks (K >> 8 means K / 256)
+    uint nsb = pc.K >> 8;
+    
+    // Accumulate results for each row
+    float acc[2] = {0.0, 0.0};  // kRB = 2 rows per subgroup
+    
+    // Process superblocks
+    for (uint sb = 0; sb < nsb; ++sb) {
+        // Load weights for this superblock
+        // This is a simplified version - actual implementation needs proper unpacking
+        // based on quantization code
+        
+        uint blk_offset = wbase_offset + row0 * nsb * 256 + sb * 256;  // Simplified
+        
+        // TODO: Implement proper weight unpacking based on quantization code
+        // For now, using placeholder values
+        float weight_val = 0.0;  // Placeholder
+        
+        // Load activation values
+        uint act_offset = (p / pc.top_k) * pc.K + sb * 256 + lane_in_subgroup * 8;
+        
+        // Accumulate dot product
+        float sum = 0.0;
+        for (uint j = 0; j < 8; ++j) {
+            if (act_offset + j < (p / pc.top_k + 1) * pc.K) {
+                float act_val = act.act_data[act_offset + j];
+                sum += weight_val * act_val;  // Placeholder
+            }
+        }
+        
+        acc[0] += sum;
+    }
+    
+    // Subgroup reduction (64 threads, not 32!)
+    acc[0] = subgroup_sum_64(acc[0]);
+    
+    // Write result (only first thread in subgroup writes)
+    if (lane_in_subgroup == 0 && row0 < pc.rows) {
+        out_buf.out_data[p * pc.rows + row0] = acc[0];
+    }
+}

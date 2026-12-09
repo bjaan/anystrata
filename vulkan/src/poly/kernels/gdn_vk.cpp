@@ -21,6 +21,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <iostream>
 #include <stdexcept>
 
 namespace strata::poly {
@@ -103,12 +104,40 @@ void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const floa
     const size_t row_n = (2 * size_t(k_heads) + n_head) * dim;
     const size_t gates = size_t(rows) * n_head, d_inner = size_t(dim) * n_head;
     const size_t keys = size_t(dim) * k_heads;
+    std::cerr << "[GDN_STEP DEBUG] Pointers: qkv=" << (void*)qkv 
+              << ", alpha=" << (void*)alpha 
+              << ", beta=" << (void*)beta 
+              << ", dt=" << (void*)dt 
+              << ", a=" << (void*)a << std::endl;
+    
     const uint64_t qo = strata_vk_compat::off(qkv), ao = strata_vk_compat::off(alpha),
                    bo = strata_vk_compat::off(beta), dto = strata_vk_compat::off(dt),
                    ao2 = strata_vk_compat::off(a), so = strata_vk_compat::off(s),
                    zo = strata_vk_compat::off(z), ono = strata_vk_compat::off(o_norm),
                    oo = strata_vk_compat::off(out),
                    no = strata_vk_compat::off(snap ? snap : out);   // bound-always; snaps gates use
+    
+    std::cerr << "[GDN_STEP DEBUG] Offsets: qo=" << qo 
+              << ", ao=" << ao 
+              << ", bo=" << bo 
+              << ", dto=" << dto 
+              << ", ao2=" << ao2 << std::endl;
+    
+    // Validate all offsets before using them
+    const uint64_t arena_size = strata::vk::Arena::instance().used();
+    auto validate_offset = [&](const char* name, uint64_t offset) {
+        if (offset > arena_size) {
+            std::cerr << "[GDN_STEP ERROR] Invalid offset for " << name << ": " 
+                      << offset << " (arena size: " << arena_size << ")" << std::endl;
+            throw std::runtime_error(std::string("gdn_step: invalid offset for ") + name);
+        }
+    };
+    
+    validate_offset("qo", qo);
+    validate_offset("ao", ao); 
+    validate_offset("bo", bo);
+    validate_offset("dto", dto);
+    validate_offset("ao2", ao2);
     uint32_t eps_bits; std::memcpy(&eps_bits, &norm_eps, 4);
 
     // 1. gdn_norm_kernel: <<<rows * k_heads, dim>>>

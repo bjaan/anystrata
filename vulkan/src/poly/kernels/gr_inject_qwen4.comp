@@ -1,0 +1,82 @@
+// vulkan/src/poly/kernels/gr_inject_qwen4.comp - Qwen4-35B-A3B inject projection
+//
+// Implements gr_inject_kernel from src/kernels/cuda/gr.cu:265-285
+// Computes: inject[c] = xq @ w_inject[c]  for c in [0, hc)
+//
+// This is a specialized GEMV that:
+// 1. Takes BF16 input (xq - normalized activations)
+// 2. Multiplies by w_inject (BF16 weights)
+// 3. Outputs inject (FP32, one value per stream)
+//
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer XQ { uint v[]; } bxq;     // [hc_dim] BF16 normalized activations
+layout(std430, binding = 1) readonly buffer WINJECT { uint v[]; } bwi; // [hc, hc_dim] BF16 weights
+layout(std430, binding = 2) buffer INJECT { float v[]; } bi;           // [hc] FP32 output
+
+layout(push_constant) uniform PC { 
+    uint hc_dim;   // n_embd * hc (reduction axis)
+    uint hc;       // number of streams (output dimension)
+} pc;
+
+shared float part[8];  // 256 threads / 32 = 8 warps
+
+// Warp-level reduction using xor butterfly
+float warp_sum(float v) {
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void main() {
+    const uint gid = gl_WorkGroupID.x;
+    const uint c = gid;  // One workgroup per output stream
+    if (c >= pc.hc) return;
+    
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = tid & 31u;
+    const uint warp = tid >> 5u;
+    
+    // Each warp computes a partial dot product for stream c
+    // w_inject[c, i] @ xq[i] for i in [0, hc_dim)
+    const uint wbase = c * pc.hc_dim;
+    float acc = 0.0f;
+    
+    for (uint i = lane; i < pc.hc_dim; i += 32u) {
+        // Load xq[i] as BF16, convert to FP32
+        const uint xq_word = bxq.v[i >> 1u];
+        const uint xq_bits = ((i & 1u) == 0u) ? (xq_word << 16u) : (xq_word & 0xFFFF0000u);
+        const float xq_f32 = uintBitsToFloat(xq_bits);
+        
+        // Load w_inject[c, i] as BF16, convert to FP32
+        const uint wj = wbase + i;
+        const uint w_word = bwi.v[wj >> 1u];
+        const uint w_bits = ((wj & 1u) == 0u) ? (w_word << 16u) : (w_word & 0xFFFF0000u);
+        const float w_f32 = uintBitsToFloat(w_bits);
+        
+        acc += xq_f32 * w_f32;
+    }
+    
+    // Reduce within warp
+    acc = warp_sum(acc);
+    
+    // Cross-warp reduction using shared memory
+    if (lane == 0u) part[warp] = acc;
+    barrier();
+    
+    if (warp == 0u && lane < 8u) {
+        acc = part[lane];
+        acc = warp_sum(acc);
+        
+        if (lane == 0u) {
+            bi.v[c] = acc;
+        }
+    }
+}

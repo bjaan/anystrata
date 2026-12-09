@@ -36,7 +36,7 @@ void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream)
     const uint32_t groups = (uint32_t) ((total + 255) / 256);
     // n_ff is CUDA's hardcoded 640 (Flash-Next's expert_feed_forward_length); Qwen4-35B-A3B uses 512.  The
     // interleaved layout needs it for BOTH the guard (n*n_ff) and the row stride (2*n_ff).
-    constexpr uint32_t N_FF = 640;
+    constexpr uint32_t N_FF = 512;
     // Tied to the compiled geometry: a change there must break this build.
     static_assert(N_FF == strata::core::kCompiledGeometry.n_ff,
                   "this launcher is compiled for core/geometry.hpp");

@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iostream>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -311,8 +312,23 @@ inline cudaError_t cudaDeviceDisablePeerAccess(int) { return cudaSuccess; }
 // ---- memory ---------------------------------------------------------------------------------------------
 inline cudaError_t cudaMalloc(void** p, size_t bytes) {
     if (!p) return cudaErrorInvalidValue;
+    
+    // Debug logging for layer 0 hc_attn_norm investigation
+    static bool debug_first_alloc = false;
+    if (!debug_first_alloc && bytes > 1000000000) {  // Large allocation (>1GB)
+        debug_first_alloc = true;
+        std::cerr << "[CUDA MALLOC DEBUG] Large allocation request: " << bytes << " bytes" << std::endl;
+    }
+    
     STRATA_VK_TRY
-    *p = strata_vk_compat::wrap(strata::vk::Arena::instance().alloc(bytes));
+    strata::vk::DevicePtr raw = strata::vk::Arena::instance().alloc(bytes);
+    if (debug_first_alloc) {
+        std::cerr << "[CUDA MALLOC DEBUG]   Arena.alloc() returned DevicePtr: " << raw << std::endl;
+    }
+    *p = strata_vk_compat::wrap(raw);
+    if (debug_first_alloc) {
+        std::cerr << "[CUDA MALLOC DEBUG]   Wrapped to: " << *p << std::endl;
+    }
     return cudaSuccess;
     STRATA_VK_CATCH(cudaErrorMemoryAllocation)
 }

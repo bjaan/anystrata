@@ -29,7 +29,7 @@ void gr_write(float* R, const float* bo, const float* inj, int64_t inj_ld, int64
     if (T <= 0) return;
     (void) stream;
     // CUDA's constants, not parameters: kernels.cu:22 declares N = 2560 and HC = 4.
-    constexpr uint32_t N = 2560, HC = 4;
+    constexpr uint32_t N = 2048, HC = 4;
     // Tied to the compiled geometry: a change there must break this build.
     static_assert(N == strata::core::kCompiledGeometry.n_embd && HC == strata::core::kCompiledGeometry.hc, "this launcher is compiled for core/geometry.hpp");
     constexpr uint32_t D = N * HC;

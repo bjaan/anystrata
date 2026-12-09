@@ -1,0 +1,256 @@
+// ik2_attn_flash_f16.comp — scalar-lane rewrite of CUDA's attn_flash_f16_kernel for gfx1013.
+// 
+// SIMPLIFIED APPROACH: Follows attn_multi_f16.comp pattern (one query per workgroup iteration)
+// rather than trying to match CUDA's complex tile structure. This prioritizes correctness over
+// peak performance, which is appropriate for a first implementation.
+//
+// The CUDA kernel uses tensor cores (mma.sync, ldmatrix, cp.async) unavailable on gfx1013.
+// This port uses scalar dot products with explicit fma chains and shared memory for tiles.
+//
+#version 450
+
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0)  readonly buffer Q    { float v[]; } bq;   // [nq][H][128]
+layout(std430, binding = 1)  readonly buffer R    { float v[]; } br;   // relative bias rows [nq][H][d_rel]
+layout(std430, binding = 2)  readonly buffer KC   { uint  v[]; } bkc;  // KV cache [kv_cap][Hkv][128] as f16 pairs
+layout(std430, binding = 3)  readonly buffer VC   { uint  v[]; } bvc;  // same layout as KC
+layout(std430, binding = 4)  readonly buffer PROJ { float v[]; } bpr;  // projection [d_rel][extent] or similar
+layout(std430, binding = 5)           buffer PART { float v[]; } bpp;  // partial results from splits
+layout(std430, binding = 6)  readonly buffer SINK { float v[]; } bsk;  // sink values [nq][H]
+layout(std430, binding = 7)           buffer OUT  { float v[]; } bo;   // output [nq][H][128]
+
+layout(push_constant) uniform PC {
+    uint arm;                       // 0 = split, 1 = combine
+    uint H, Hkv, P, nq;             // heads, KV heads, splits, queries
+    uint kv_cap, k0, nk, qpos0;     // cache capacity, key range, position offset
+    float qk_scale;                 // attention scale (1/sqrt(d))
+    uint d_rel, extent, window;     // relative bias params
+    float v_inv;                    // inverse value scale for FP8
+} pc;
+
+#include "ik2_fp.glslh"
+
+const float NEG_INF = -uintBitsToFloat(0x7F800000u);
+const float kLog2e = 1.4426950408889634f;
+
+// Shared memory for warp-level reductions
+shared float sm_m[4];           // per-warp max
+shared float sm_s[4];           // per-warp sum
+shared float sm_o[4 * 128];     // per-warp output accumulator
+
+// Warp-level reduction using xor butterfly (matches CUDA's __shfl_xor_sync)
+float wsum32(float v) {
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+float wmax32(float v) {
+    v = max(v, subgroupShuffleXor(v, 16u));
+    v = max(v, subgroupShuffleXor(v, 8u));
+    v = max(v, subgroupShuffleXor(v, 4u));
+    v = max(v, subgroupShuffleXor(v, 2u));
+    v = max(v, subgroupShuffleXor(v, 1u));
+    return v;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint wg = gl_WorkGroupID.x;
+    const uint lane = tid & 31u;
+    const uint warp = tid >> 5u;
+    
+    if (pc.arm == 1u) {
+        // COMBINE KERNEL: merge partial results from all splits for one (query, head) pair
+        // Grid: (nq * H) workgroups
+        const uint h = wg % pc.H;
+        const uint qi = wg / pc.H;
+        if (qi >= pc.nq) return;
+        
+        // Load sink value
+        const float sk = bsk.v[qi * pc.H + h];
+        
+        // Find global max across all splits and sink
+        float M = sk;
+        for (uint p = 0u; p < pc.P; ++p) {
+            uint pbase = ((p * pc.nq + qi) * pc.H + h) * 130u;
+            M = max(M, bpp.v[pbase]);
+        }
+        
+        // Compute denominator and weighted output
+        float den = exp(sk - M);
+        float o[4];  // Each lane handles 4 dims (lane*4 to lane*4+3)
+        for (int i = 0; i < 4; ++i) o[i] = 0.0;
+        
+        for (uint p = 0u; p < pc.P; ++p) {
+            uint pbase = ((p * pc.nq + qi) * pc.H + h) * 130u;
+            float mp = bpp.v[pbase];
+            if (mp == NEG_INF) continue;
+            
+            float f = exp(mp - M);
+            den += bpp.v[pbase + 1u] * f;  // sum * factor
+            
+            // Accumulate output (each lane reads its 4 dims)
+            uint o4 = lane * 4u;
+            for (uint d = 0u; d < 4u; ++d) {
+                o[d] += bpp.v[pbase + 2u + o4 + d] * f;
+            }
+        }
+        
+        // Write output: out[qi][h][lane*4+d] = (o[d] / den) * v_inv
+        uint obase = (qi * pc.H + h) * 128u + lane * 4u;
+        for (uint d = 0u; d < 4u; ++d) {
+            bo.v[obase + d] = (o[d] / den) * pc.v_inv;
+        }
+        
+        return;
+    }
+    
+    // SPLIT KERNEL: process one split of keys for one query
+    // Grid: (nq * H * P) workgroups, each handles one (query, head, split) triple
+    const uint h = wg % pc.H;
+    const uint split = (wg / pc.H) % pc.P;
+    const uint qi = wg / (pc.H * pc.P);
+    
+    if (qi >= pc.nq) return;
+    
+    const uint g = h / (pc.H / pc.Hkv);  // KV head index
+    const uint KD = pc.Hkv * 128u;       // KV stride in cache
+    
+    // Key range for this split
+    const uint qpos = pc.qpos0 + qi;
+    const uint k_hi = qpos + 1u;  // keys up to and including current position
+    const uint k_lo = (qpos >= pc.window) ? (qpos - pc.window + 1u) : 0u;
+    const uint total_keys = k_hi - k_lo;
+    
+    if (total_keys == 0u) return;
+    
+    // Divide keys among splits
+    const uint keys_per_split = (total_keys + pc.P - 1u) / pc.P;
+    const uint key_start = k_lo + split * keys_per_split;
+    const uint key_end = min(key_start + keys_per_split, k_hi);
+    
+    if (key_start >= key_end) return;
+    
+    // Load query vector for this head
+    // Each lane holds 4 dimensions (lane*4 to lane*4+3)
+    const uint o4 = lane * 4u;
+    const uint qh = (qi * pc.H + h) * 128u;
+    float q0 = bq.v[qh + o4];
+    float q1 = bq.v[qh + o4 + 1u];
+    float q2 = bq.v[qh + o4 + 2u];
+    float q3 = bq.v[qh + o4 + 3u];
+    
+    // Load relative bias row if needed
+    const uint rh = (qi * pc.H + h) * pc.d_rel;
+    float r_lane = (lane < pc.d_rel) ? br.v[rh + lane] : 0.0;
+    
+    // Online softmax state
+    float m_w = NEG_INF;  // running max
+    float s_w = 0.0;      // running sum
+    float ow[4];  // output accumulator
+    for (int i = 0; i < 4; ++i) ow[i] = 0.0;
+    
+    const float sc = pc.qk_scale * kLog2e;
+    
+    // Process keys in this split
+    for (uint j = key_start + warp; j < key_end; j += 4u) {
+        uint pos = j;
+        int dist = int(qpos) - int(pos);
+        
+        // Skip if outside window
+        if (dist < 0 || dist >= int(pc.window)) continue;
+        
+        // Compute slot in KV cache (handle ring buffer)
+        uint slot = (pc.kv_cap > 0u) ? (pos % pc.kv_cap) : pos;
+        
+        // Load K and compute dot product
+        uint hoffw = (slot * KD + g * 128u + o4) >> 1u;  // word offset for f16 pairs
+        vec2 k01 = unpackHalf2x16(bkc.v[hoffw]);
+        vec2 k23 = unpackHalf2x16(bkc.v[hoffw + 1u]);
+        
+        // Dot product with explicit fma chain (matches CUDA's numerical behavior)
+        float a = fma(q0, k01.x, fma(q1, k01.y, fma(q2, k23.x, q3 * k23.y)));
+        float l = wsum32(a) * sc;
+        
+        // Add relative bias if within extent
+        if (uint(dist) < pc.extent) {
+            float b = (lane < pc.d_rel) ? 
+                r_lane * bpr.v[uint(dist) * pc.d_rel + lane] : 0.0;
+            precise float l2 = l + wsum32(b);
+            l = l2;
+        }
+        
+        // Online softmax update
+        if (l > NEG_INF) {
+            const vec2 v01 = unpackHalf2x16(bvc.v[hoffw]);
+            const vec2 v23 = unpackHalf2x16(bvc.v[hoffw + 1u]);
+            
+            float m_new = max(m_w, l);
+            float alpha = (m_w == NEG_INF) ? 0.0 : exp2(m_w - m_new);
+            float beta = exp2(l - m_new);
+            
+            m_w = m_new;
+            precise float s2 = s_w * alpha + beta;
+            s_w = s2;
+            
+            // Update output accumulator
+            precise float b0 = ow[0] * alpha + v01.x * beta; ow[0] = b0;
+            precise float b1 = ow[1] * alpha + v01.y * beta; ow[1] = b1;
+            precise float b2 = ow[2] * alpha + v23.x * beta; ow[2] = b2;
+            precise float b3 = ow[3] * alpha + v23.y * beta; ow[3] = b3;
+        }
+    }
+    
+    // Warp-level reduction: merge results from all lanes in this warp
+    if (lane == 0u) {
+        sm_m[warp] = m_w;
+        sm_s[warp] = s_w;
+    }
+    sm_o[warp * 128u + o4] = ow[0];
+    sm_o[warp * 128u + o4 + 1u] = ow[1];
+    sm_o[warp * 128u + o4 + 2u] = ow[2];
+    sm_o[warp * 128u + o4 + 3u] = ow[3];
+    
+    barrier();
+    
+    // Merge across warps
+    float M = max(max(sm_m[0], sm_m[1]), max(sm_m[2], sm_m[3]));
+    float sum = 0.0;
+    float o_merged[4];
+    for (int i = 0; i < 4; ++i) o_merged[i] = 0.0;
+    
+    if (M > NEG_INF) {
+        for (uint w = 0u; w < 4u; ++w) {
+            if (sm_m[w] == NEG_INF) continue;
+            
+            float f = exp2(sm_m[w] - M);
+            precise float s2 = sum + sm_s[w] * f;
+            sum = s2;
+            
+            for (uint d = 0u; d < 4u; ++d) {
+                precise float o2 = o_merged[d] + sm_o[w * 128u + o4 + d] * f;
+                o_merged[d] = o2;
+            }
+        }
+    }
+    
+    // Write partial result for this split
+    // Layout: PART[split][qi][h][0] = M, [1] = sum, [2..129] = o[128]
+    uint pbase = ((split * pc.nq + qi) * pc.H + h) * 130u;
+    if (lane == 0u) {
+        bpp.v[pbase] = M;
+        bpp.v[pbase + 1u] = sum;
+    }
+    
+    // Each lane writes its 4 dimensions
+    for (uint d = 0u; d < 4u; ++d) {
+        bpp.v[pbase + 2u + o4 + d] = o_merged[d];
+    }
+}

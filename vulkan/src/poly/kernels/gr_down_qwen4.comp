@@ -1,0 +1,91 @@
+// vulkan/src/poly/kernels/gr_down_qwen4.comp - Qwen4-35B-A3B down projection
+//
+// Implements gr_down_kernel from src/kernels/cuda/gr.cu:180-229
+// Computes: lo[k] = silu(xq @ w_down[k]) / hc  for k in [0, hc_lr)
+//
+// This is a specialized GEMV that:
+// 1. Takes BF16 input (xq - normalized activations)
+// 2. Multiplies by w_down (BF16 weights)
+// 3. Applies SiLU activation
+// 4. Divides by hc (part of the contract)
+// 5. Outputs lo (FP32, before SiLU in CUDA, but we'll output pre-SiLU for gr_silu to handle)
+//
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer XQ { uint v[]; } bxq;   // [hc_dim] BF16 normalized activations
+layout(std430, binding = 1) readonly buffer WDOWN { uint v[]; } bwd; // [hc_lr, hc_dim] BF16 weights (transposed)
+layout(std430, binding = 2) buffer LO { float v[]; } blo;            // [hc_lr] FP32 output (pre-SiLU)
+
+layout(push_constant) uniform PC { 
+    uint hc_dim;   // n_embd * hc (reduction axis)
+    uint hc_lr;    // low-rank dimension (output dimension)
+    uint hc;       // number of streams (for division)
+} pc;
+
+shared float part[8];  // 256 threads / 32 = 8 warps
+
+// BF16 to FP32 conversion (exact, lossless)
+float bf16_to_f32(uint h) {
+    return uintBitsToFloat(h << 16u);
+}
+
+// Warp-level reduction using xor butterfly
+float warp_sum(float v) {
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void main() {
+    const uint gid = gl_WorkGroupID.x;
+    const uint k = gid;  // One workgroup per output row
+    if (k >= pc.hc_lr) return;
+    
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = tid & 31u;
+    const uint warp = tid >> 5u;
+    
+    // Each warp computes a partial dot product for row k
+    // w_down[k, i] @ xq[i] for i in [0, hc_dim)
+    const uint wbase = k * pc.hc_dim;
+    float acc = 0.0f;
+    
+    for (uint i = lane; i < pc.hc_dim; i += 32u) {
+        // Load xq[i] as BF16, convert to FP32
+        const uint xq_word = bxq.v[i >> 1u];
+        const uint xq_bits = ((i & 1u) == 0u) ? (xq_word << 16u) : (xq_word & 0xFFFF0000u);
+        const float xq_f32 = uintBitsToFloat(xq_bits);
+        
+        // Load w_down[k, i] as BF16, convert to FP32
+        const uint wj = wbase + i;
+        const uint w_word = bwd.v[wj >> 1u];
+        const uint w_bits = ((wj & 1u) == 0u) ? (w_word << 16u) : (w_word & 0xFFFF0000u);
+        const float w_f32 = uintBitsToFloat(w_bits);
+        
+        acc += xq_f32 * w_f32;
+    }
+    
+    // Reduce within warp
+    acc = warp_sum(acc);
+    
+    // Cross-warp reduction using shared memory
+    if (lane == 0u) part[warp] = acc;
+    barrier();
+    
+    if (warp == 0u && lane < 8u) {
+        acc = part[lane];
+        acc = warp_sum(acc);
+        
+        if (lane == 0u) {
+            // Divide by hc (part of the contract, before SiLU)
+            blo.v[k] = acc / float(pc.hc);
+        }
+    }
+}

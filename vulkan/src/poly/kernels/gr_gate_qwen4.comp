@@ -1,0 +1,97 @@
+// vulkan/src/poly/kernels/gr_gate_qwen4.comp - Qwen4-35B-A3B gate kernel
+//
+// Implements gr_gate_kernel from src/kernels/cuda/gr.cu:231-248
+// Computes: gated[i] = xn[i] * sigmoid(bf16(lq) @ w_up.T)[i]
+//
+// This is a specialized GEMV that:
+// 1. Takes BF16 input (lq) and converts to FP32 internally
+// 2. Multiplies by w_up (BF16 weights)
+// 3. Applies sigmoid activation
+// 4. Multiplies element-wise by xn (FP32)
+// 5. Outputs gated result (FP32)
+//
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer LQ { uint v[]; } blq;    // [hc_lr] BF16 (low-rank after SiLU)
+layout(std430, binding = 1) readonly buffer WUP { uint v[]; } bup;   // [hc_dim, hc_lr] BF16 weights
+layout(std430, binding = 2) readonly buffer XN { float v[]; } bx;    // [hc_dim] FP32 normalized activations
+layout(std430, binding = 3) buffer GATED { float v[]; } bg;          // [hc_dim] FP32 output
+
+layout(push_constant) uniform PC { 
+    uint hc_dim;   // n_embd * hc (output dimension)
+    uint hc_lr;    // low-rank dimension (reduction axis)
+} pc;
+
+shared float part[8];  // 256 threads / 32 = 8 warps
+
+// BF16 to FP32 conversion (exact, lossless)
+float bf16_to_f32(uint h) {
+    return uintBitsToFloat(h << 16u);
+}
+
+// Sigmoid activation
+float sigmoid_f(float x) {
+    return 1.0f / (1.0f + exp(-x));
+}
+
+// Warp-level reduction using xor butterfly
+float warp_sum(float v) {
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void main() {
+    const uint gid = gl_WorkGroupID.x;
+    const uint i = gid;  // One workgroup per output row
+    if (i >= pc.hc_dim) return;
+    
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = tid & 31u;
+    const uint warp = tid >> 5u;
+    
+    // Each warp computes a partial dot product for row i
+    // w_up[i, k] @ lq[k] for k in [0, hc_lr)
+    const uint wbase = i * pc.hc_lr;
+    float acc = 0.0f;
+    
+    for (uint k = lane; k < pc.hc_lr; k += 32u) {
+        // Load lq[k] as BF16, convert to FP32
+        const uint lq_word = blq.v[k >> 1u];
+        const uint lq_bits = ((k & 1u) == 0u) ? (lq_word << 16u) : (lq_word & 0xFFFF0000u);
+        const float lq_f32 = uintBitsToFloat(lq_bits);
+        
+        // Load w_up[i, k] as BF16, convert to FP32
+        const uint wj = wbase + k;
+        const uint w_word = bup.v[wj >> 1u];
+        const uint w_bits = ((wj & 1u) == 0u) ? (w_word << 16u) : (w_word & 0xFFFF0000u);
+        const float w_f32 = uintBitsToFloat(w_bits);
+        
+        acc += lq_f32 * w_f32;
+    }
+    
+    // Reduce within warp
+    acc = warp_sum(acc);
+    
+    // Cross-warp reduction using shared memory
+    if (lane == 0u) part[warp] = acc;
+    barrier();
+    
+    if (warp == 0u && lane < 8u) {
+        acc = part[lane];
+        acc = warp_sum(acc);
+        
+        if (lane == 0u) {
+            // Apply sigmoid and multiply by xn[i]
+            const float gate = sigmoid_f(acc);
+            bg.v[i] = bx.v[i] * gate;
+        }
+    }
+}

@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iostream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -38,12 +39,25 @@ void init() {
     g_init = true;
     VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     ai.pApplicationName = "strata";
+    ai.apiVersion = VK_API_VERSION_1_3;  // Request Vulkan 1.3 for SPIR-V 1.6 support
+    
+    // Enable validation layers if requested via environment variable
+    const char* validation_layers[] = {"VK_LAYER_KHRONOS_validation"};
+    bool enable_validation = std::getenv("STRATA_VK_VALIDATION") != nullptr;
+    
     const char* iext[] = {"VK_KHR_portability_enumeration", "VK_KHR_get_physical_device_properties2"};
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &ai;
     ici.enabledExtensionCount = 2;
     ici.ppEnabledExtensionNames = iext;
     ici.flags = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+    
+    if (enable_validation) {
+        std::cerr << "[VULKAN] Enabling validation layers" << std::endl;
+        ici.enabledLayerCount = 1;
+        ici.ppEnabledLayerNames = validation_layers;
+    }
+    
     VKCK(vkCreateInstance(&ici, nullptr, &g_instance));
 
     uint32_t n = 0;

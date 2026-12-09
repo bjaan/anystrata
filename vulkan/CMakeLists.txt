@@ -213,6 +213,52 @@ add_library(strata_vk_kernel_gemv_bf16 STATIC src/poly/kernels/gemv_bf16_vk.cpp 
 target_include_directories(strata_vk_kernel_gemv_bf16 PUBLIC ${STRATA_ROOT}/include ${STRATA_ROOT}/src/poly ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_BINARY_DIR}/spv)
 target_link_libraries(strata_vk_kernel_gemv_bf16 PUBLIC strata_vk_runtime strata_vk_compat)
 
+# Qwen4-35B-A3B hyper-connection kernels: gr_down, gr_gate, gr_inject
+set(_qwen4_gr_spvs "")
+foreach(_k gr_down_qwen4 gr_gate_qwen4 gr_inject_qwen4)
+  set(_spv ${CMAKE_CURRENT_BINARY_DIR}/spv/${_k}.spv)
+  add_custom_command(OUTPUT ${_spv}
+    COMMAND ${CMAKE_COMMAND} -E env VK_GLSLC_MODE=${GLSLC_MODE} VK_GLSLC_TOOL=${GLSLC_TOOL}
+            ${VK_GLSLC} --target-env=vulkan1.3 -O
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/kernels/${_k}.comp -o ${_spv}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/kernels/${_k}.comp ${VK_GLSLC}
+    COMMENT "vk-glslc ${_k}.comp")
+  set(_inc ${CMAKE_CURRENT_BINARY_DIR}/spv/${_k}.spv.h)
+  add_custom_command(OUTPUT ${_inc}
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spv.py ${_spv} ${_inc} ${_k}
+    DEPENDS ${_spv})
+  list(APPEND _qwen4_gr_spvs ${_inc})
+endforeach()
+add_library(strata_vk_kernel_qwen4_gr STATIC 
+  src/poly/kernels/gr_down_qwen4_vk.cpp
+  src/poly/kernels/gr_gate_qwen4_vk.cpp
+  src/poly/kernels/gr_inject_qwen4_vk.cpp
+  ${_qwen4_gr_spvs})
+target_include_directories(strata_vk_kernel_qwen4_gr PUBLIC ${STRATA_ROOT}/include ${STRATA_ROOT}/src/poly ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_BINARY_DIR}/spv)
+target_link_libraries(strata_vk_kernel_qwen4_gr PUBLIC strata_vk_runtime strata_vk_compat)
+
+# Q4Lite MoE kernels for Qwen4-35B-A3B support (port from upstream q4lite)
+set(_q4_moe_spvs "")
+foreach(_k q4_moe_gu_simple)
+  set(_spv ${CMAKE_CURRENT_BINARY_DIR}/spv/${_k}.spv)
+  add_custom_command(OUTPUT ${_spv}
+    COMMAND ${CMAKE_COMMAND} -E env VK_GLSLC_MODE=${GLSLC_MODE} VK_GLSLC_TOOL=${GLSLC_TOOL}
+            ${VK_GLSLC} --target-env=vulkan1.2 -O
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/kernels/${_k}.comp -o ${_spv}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/kernels/${_k}.comp ${VK_GLSLC}
+    COMMENT "vk-glslc ${_k}.comp")
+  set(_inc ${CMAKE_CURRENT_BINARY_DIR}/spv/${_k}.spv.h)
+  add_custom_command(OUTPUT ${_inc}
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spv.py ${_spv} ${_inc} ${_k}
+    DEPENDS ${_spv})
+  list(APPEND _q4_moe_spvs ${_inc})
+endforeach()
+add_library(strata_vk_kernel_q4_moe STATIC 
+  src/poly/kernels/q4_moe_gu_vk.cpp
+  ${_q4_moe_spvs})
+target_include_directories(strata_vk_kernel_q4_moe PUBLIC ${STRATA_ROOT}/include ${STRATA_ROOT}/src/poly ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_BINARY_DIR}/spv)
+target_link_libraries(strata_vk_kernel_q4_moe PUBLIC strata_vk_runtime strata_vk_compat)
+
 # Task 2.4: poly conv4_silu — three compiled variants of one .comp (CONV_VARIANT=0 the token-walk
 # kernel, =1 the rows kernel) plus the separate conv4_state.comp the rows arm pairs with.
 set(_conv_spvs "")
@@ -1061,9 +1107,14 @@ set(VK_POLY_ENGINE_SRC
   ${STRATA_ROOT}/src/poly/engine.cpp
   ${STRATA_ROOT}/src/poly/glm5next.cpp
   ${STRATA_ROOT}/src/poly/qwen35.cpp
+  ${STRATA_ROOT}/src/poly/qwen4.cpp
   ${STRATA_ROOT}/src/poly/gemma4.cpp
   ${STRATA_ROOT}/src/poly/deepseek4.cpp
   ${STRATA_ROOT}/src/poly/lfm2moe.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/kernels/gr_read_qwen4_vk.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels/gr_norm_qwen4_vk.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels/gr_silu_qwen4_vk.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/pack/kernels/gr_write_qwen4_vk.cpp
   ${STRATA_ROOT}/src/poly/cpu_experts.cpp
   ${STRATA_ROOT}/src/core/conversation_memory.cpp
   ${STRATA_ROOT}/src/core/graph.cpp          # cudaGraph* -> compat graph traps (--no-graphs stays off them)
@@ -1081,6 +1132,7 @@ set(VK_POLY_ENGINE_LIBS
   strata_vk_kernel_gemv strata_vk_kernel_gemv_bf16 strata_vk_kernel_conv4_silu strata_vk_kernel_gdn strata_vk_kernel_elementwise
   strata_vk_kernel_head_norm_rope strata_vk_kernel_store_f16 strata_vk_kernel_store_q8 strata_vk_kernel_store_f16_at strata_vk_kernel_store_q8_at strata_vk_kernel_attend strata_vk_kernel_attend_batch strata_vk_kernel_likeliest
   strata_vk_kernel_bf16_to_f32 strata_vk_kernel_gemm_f32
+  strata_vk_kernel_qwen4_gr
   strata_vk_poly_kernels strata_vk_core
   ggml-cpu ggml-base)
 
@@ -1827,6 +1879,18 @@ add_executable(ik2_rope_rmsmix_vk_parity src/tests/ik2_rope_rmsmix_vk_parity.cpp
 target_include_directories(ik2_rope_rmsmix_vk_parity PRIVATE ${STRATA_ROOT}/src/ik2 ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(ik2_rope_rmsmix_vk_parity PRIVATE strata_vk_kernel_ik2_rope_neox strata_vk_kernel_ik2_rms_multi strata_vk_kernel_ik2_mix_rms strata_vk_kernel_ik2_rms strata_vk_runtime strata_vk_compat)
 add_test(NAME ik2_rope_rmsmix_vk_parity COMMAND ik2_rope_rmsmix_vk_parity)
+
+# Q4Lite MoE kernel tests
+add_executable(q4_moe_gu_vk_parity src/tests/q4_moe_gu_vk_parity.cpp)
+target_include_directories(q4_moe_gu_vk_parity PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(q4_moe_gu_vk_parity PRIVATE strata_vk_kernel_q4_moe strata_vk_runtime strata_vk_compat)
+add_test(NAME q4_moe_gu_vk_parity COMMAND q4_moe_gu_vk_parity)
+
+# Q4Lite MoE parity test (Vulkan vs CPU reference)
+add_executable(q4_moe_gu_parity_test src/tests/q4_moe_gu_parity_test.cpp)
+target_include_directories(q4_moe_gu_parity_test PRIVATE ${STRATA_ROOT}/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(q4_moe_gu_parity_test PRIVATE strata_vk_kernel_q4_moe strata_vk_runtime strata_vk_compat)
+add_test(NAME q4_moe_gu_parity_test COMMAND q4_moe_gu_parity_test)
 
 add_executable(anystrata-gguf-ik2-vk
   src/ik2/main_vk.cpp

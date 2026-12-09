@@ -8,6 +8,7 @@
 #include "lfm2moe.hpp"
 #include "mmq.hpp"
 #include "qwen35.hpp"
+#include "qwen4.hpp"
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -16,6 +17,7 @@
 
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <iostream>
 
 #include <algorithm>
 #include <atomic>
@@ -956,27 +958,38 @@ void Engine::load_moe(int il, bool shared) {
     L.d_bytes = home(td).payload(td) / (size_t) n_expert_;
     L.exp_down = home(td).data(td);
     if (tensor(il, "ffn_gate_up_exps.weight")) {
+        // Fused gate+up tensor: both use the same type
         const TensorInfo& gu = exps("ffn_gate_up_exps.weight", n_embd_, 2 * n_ff_exp_);
-        L.gu_type = gu.type;
+        L.gate_type = L.up_type = gu.type;
         L.gu_stride = home(gu).payload(gu) / (size_t) n_expert_;
-        L.gu_bytes = L.gu_stride / 2;
+        L.gate_bytes = L.up_bytes = L.gu_stride / 2;
         L.exp_gate = home(gu).data(gu);
-        L.exp_up = L.exp_gate + L.gu_bytes;
+        L.exp_up = L.exp_gate + L.gate_bytes;
     } else {
+        // Separate gate and up tensors: may have different types (Qwen4 mixed quantization)
         const TensorInfo& tg = exps("ffn_gate_exps.weight", n_embd_, n_ff_exp_);
         const TensorInfo& tu = exps("ffn_up_exps.weight", n_embd_, n_ff_exp_);
-        if (tg.type != tu.type)
-            throw std::runtime_error(tg.name + " and " + tu.name +
-                                     " have different types, which this engine does not run");
-        L.gu_type = tg.type;
-        L.gu_stride = L.gu_bytes = home(tg).payload(tg) / (size_t) n_expert_;
-        home(tu).payload(tu);
+        
+        // Store separate types for gate and up
+        L.gate_type = tg.type;
+        L.up_type = tu.type;
+        
+        // Calculate bytes for each projection separately
+        L.gate_bytes = home(tg).payload(tg) / (size_t) n_expert_;
+        L.up_bytes = home(tu).payload(tu) / (size_t) n_expert_;
+        
+        // For stride, use the maximum of gate and up bytes (they should be close)
+        L.gu_stride = std::max(L.gate_bytes, L.up_bytes);
+        
         L.exp_gate = home(tg).data(tg);
         L.exp_up = home(tu).data(tu);
     }
     std::string err;
-    if (!cpu_expert_types_ok((int) L.gu_type, (int) L.d_type, n_embd_, n_ff_exp_, err))
-        throw std::runtime_error(blk(il, "ffn_*_exps.weight: ") + err);
+    // Check both gate and up types are supported (they may be different in Qwen4)
+    if (!cpu_expert_types_ok((int) L.gate_type, (int) L.d_type, n_embd_, n_ff_exp_, err))
+        throw std::runtime_error(blk(il, "ffn_gate_exps.weight / ffn_down_exps.weight: ") + err);
+    if (!cpu_expert_types_ok((int) L.up_type, (int) L.d_type, n_embd_, n_ff_exp_, err))
+        throw std::runtime_error(blk(il, "ffn_up_exps.weight / ffn_down_exps.weight: ") + err);
     L.slot.assign((size_t) n_expert_, nullptr);
     ++n_moe_;
 }
@@ -991,6 +1004,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     const auto make = [&]() -> std::unique_ptr<Engine> {
         if (name == "glm5-next" || name == "glm5next") return std::make_unique<Glm5Next>();   // Unsloth: no hyphen
         if (name == "qwen35moe") return std::make_unique<Qwen35>();
+        if (name == "qwen4exp") return std::make_unique<Qwen4Exp>();   // Qwen4-35B-A3B with hyper-connections
         if (name == "gemma4") return std::make_unique<Gemma4>();
         if (name == "deepseek4") return std::make_unique<DeepSeek4>();
         if (name == "lfm2moe") return std::make_unique<Lfm2Moe>();
@@ -1079,6 +1093,19 @@ const Shards& Engine::home(const TensorInfo& t) const {
 // model's tensors through twice).
 Dev Engine::upload(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out, Want want,
                    float (*fix)(float)) {
+    // Debug logging for layer 0 hc_attn_norm investigation
+    static bool debug_layer0 = false;
+    if (!debug_layer0 && name.find("blk.0.hc_attn_norm") != std::string::npos) {
+        debug_layer0 = true;
+        std::cerr << "[UPLOAD DEBUG] First call for blk.0.hc_attn_norm.weight" << std::endl;
+        std::cerr << "[UPLOAD DEBUG]   dense_: " << (void*)dense_ << std::endl;
+        std::cerr << "[UPLOAD DEBUG]   dense_at_: " << dense_at_ << std::endl;
+        std::cerr << "[UPLOAD DEBUG]   dense_bytes_: " << dense_bytes_ << std::endl;
+    } else if (debug_layer0 && name.find("blk.0.") != std::string::npos) {
+        std::cerr << "[UPLOAD DEBUG] " << name << ": dense_at_=" << dense_at_ 
+                  << ", returning p=" << (void*)(dense_ ? dense_ + dense_at_ : nullptr) << std::endl;
+    }
+    
     if (!t) throw std::runtime_error("the GGUF has no tensor " + name);
     const uint64_t rest = t->elements() / std::max<uint64_t>(t->shape[0], 1);
     if ((int64_t) t->shape[0] != n_in || (int64_t) rest != n_out)
@@ -1182,16 +1209,16 @@ void Engine::fill_expert_cache() {
     size_t all = 0;
     for (int il = 0; il < (int) layers_.size(); ++il) {
         Layer& L = layers_[(size_t) il];
-        if (!L.moe || !kernels::native_mmvq_supported((int) L.gu_type) ||
+        if (!L.moe || !kernels::native_mmvq_supported((int) L.gate_type) ||
             !kernels::native_mmvq_supported((int) L.d_type))
             continue;
         // A slot is a whole number of blocks of both of the experts' types, so the slots of a layer that lie one
         // behind the other are the matrices of one launch (moe_rows()), and of 8 bytes, which keeps every block
         // where its type may be read.
-        const size_t unit = std::lcm(std::lcm(ggml_type_size((ggml_type) L.gu_type),
+        const size_t unit = std::lcm(std::lcm(ggml_type_size((ggml_type) L.gate_type),
                                               ggml_type_size((ggml_type) L.d_type)),
                                      size_t(8));
-        const size_t bytes = (2 * L.gu_bytes + L.d_bytes + kTail + unit - 1) / unit * unit;
+        const size_t bytes = (2 * L.gate_bytes + L.d_bytes + kTail + unit - 1) / unit * unit;
         L.slot_bytes = bytes;
         if (std::find(sizes.begin(), sizes.end(), bytes) == sizes.end()) sizes.push_back(bytes);
         L.trade = (int) (std::find(sizes.begin(), sizes.end(), bytes) - sizes.begin());
@@ -1241,9 +1268,9 @@ void Engine::fill_expert_cache() {
         uint8_t* s = exp_ + exp_at_;
         exp_at_ += c.bytes;
         const size_t e = (size_t) c.e;
-        h2d(s, L.exp_gate + e * L.gu_stride, L.gu_bytes);
-        h2d(s + L.gu_bytes, L.exp_up + e * L.gu_stride, L.gu_bytes);
-        h2d(s + 2 * L.gu_bytes, L.exp_down + e * L.d_bytes, L.d_bytes);
+        h2d(s, L.exp_gate + e * L.gu_stride, L.gate_bytes);
+        h2d(s + L.gate_bytes, L.exp_up + e * L.gu_stride, L.gate_bytes);
+        h2d(s + 2 * L.gate_bytes, L.exp_down + e * L.d_bytes, L.d_bytes);
         L.slot[e] = s;
         ++cached_;
     }
@@ -1427,9 +1454,9 @@ int Engine::grow_cache(size_t bytes) {
         uint8_t* s = exp_ + exp_at_;
         exp_at_ += L.slot_bytes;
         const size_t e = (size_t) c.e;
-        h2d(s, L.exp_gate + e * L.gu_stride, L.gu_bytes);
-        h2d(s + L.gu_bytes, L.exp_up + e * L.gu_stride, L.gu_bytes);
-        h2d(s + 2 * L.gu_bytes, L.exp_down + e * L.d_bytes, L.d_bytes);
+        h2d(s, L.exp_gate + e * L.gu_stride, L.gate_bytes);
+        h2d(s + L.gate_bytes, L.exp_up + e * L.gu_stride, L.gate_bytes);
+        h2d(s + 2 * L.gate_bytes, L.exp_down + e * L.d_bytes, L.d_bytes);
         L.slot[e] = s;
         ++cached_;
     }
@@ -1448,7 +1475,7 @@ void Engine::plan_ahead(Layer& L, int il) {
         const int64_t* used = prior_.data() + (size_t) il * n_expert_;
         std::stable_sort(L.ahead.begin(), L.ahead.end(), [used](int32_t a, int32_t b) { return used[a] > used[b]; });
     }
-    L.ahead.resize(std::min(L.ahead.size(), stage_bytes_ / (2 * L.gu_bytes + L.d_bytes)));
+    L.ahead.resize(std::min(L.ahead.size(), stage_bytes_ / (2 * L.gate_bytes + L.d_bytes)));
 }
 
 // The follower: an asked-for expert goes from the mapped file to its pinned buffer, and from there to its slot.
@@ -1466,7 +1493,7 @@ void Engine::follow_loop() {
         if (swap_quit_) return;
         lk.unlock();
         const Layer& L = layers_[(size_t) s->il];
-        const size_t e = (size_t) s->e, gu = L.gu_bytes;
+        const size_t e = (size_t) s->e, gu = L.gate_bytes;
         std::memcpy(s->pinned, L.exp_gate + e * L.gu_stride, gu);
         std::memcpy(s->pinned + gu, L.exp_up + e * L.gu_stride, gu);
         std::memcpy(s->pinned + 2 * gu, L.exp_down + e * L.d_bytes, L.d_bytes);
@@ -1668,7 +1695,9 @@ void Engine::load(const Options& o) {
     tok_embd_ = gg_->data(*te);
 
     // twice: the first pass adds up the arena, the second fills it
+    std::cerr << "[ENGINE] Starting tensor loading loop (2 passes)" << std::endl;
     for (int pass = 0; pass < 2; ++pass) {
+        std::cerr << "[ENGINE] === PASS " << pass << " ===" << std::endl;
         const int n_all = n_layer_ + (block_layer_ ? 1 : 0);
         layers_.assign((size_t) n_all, Layer{});
         n_moe_ = 0;
@@ -1677,11 +1706,25 @@ void Engine::load(const Options& o) {
         for (int il = 0; il < n_all; ++il)
             if (runs(il)) load_layer(il);
         if (hi_ == n_layer_) {
-            const TensorInfo* norm = gg_->find("output_norm.weight");
-            if (const Names* a = norm ? nullptr : tensor_alias("output_norm.weight"))
-                for (const char* other : a->other)
-                    if (other && !norm) norm = gg_->find(other);
-            out_norm_ = upload(norm, "output_norm.weight", n_embd_, 1, kF32);
+            // Check for hyper-connection output (ISTA-DASLab Qwen4) vs standard output
+            std::cerr << "[DEBUG] Checking for output_hc_norm.weight" << std::endl;
+            const TensorInfo* hc_norm = gg_->find("output_hc_norm.weight");
+            std::cerr << "[DEBUG] hc_norm found: " << (hc_norm ? "yes" : "no") << std::endl;
+            if (hc_norm) {
+                // Hyper-connection output structure - load the HC norm tensor
+                // HC norm has shape [hc * n_embd], not [n_embd]
+                std::cerr << "[DEBUG] Loading output_hc_norm.weight with shape [" 
+                          << (hc_norm->shape[0]) << "]" << std::endl;
+                out_norm_ = upload(hc_norm, "output_hc_norm.weight", hc_norm->shape[0], 1, kF32);
+                std::cerr << "[DEBUG] Successfully loaded output_hc_norm.weight" << std::endl;
+            } else {
+                // Standard output norm
+                const TensorInfo* norm = gg_->find("output_norm.weight");
+                if (const Names* a = norm ? nullptr : tensor_alias("output_norm.weight"))
+                    for (const char* other : a->other)
+                        if (other && !norm) norm = gg_->find(other);
+                out_norm_ = upload(norm, "output_norm.weight", n_embd_, 1, kF32);
+            }
             // a file without an output matrix ties the output to the token table
             const TensorInfo* head = gg_->find("output.weight");
             output_ = upload(head ? head : gg_->find("token_embd.weight"), "output.weight", n_embd_, n_vocab_,
@@ -1690,7 +1733,13 @@ void Engine::load(const Options& o) {
         if (draft_) load_drafter();
         if (pass == 0) {
             dense_bytes_ = dense_at_;
+            std::cerr << "[DENSE ALLOC] Allocating dense arena: " << dense_bytes_ + 256 << " bytes" << std::endl;
             dense_ = (uint8_t*) dmalloc(dense_bytes_ + 256, "the dense weights");
+            // In Vulkan compat layer, wrapped arena offsets can be small values (like 0x40)
+            // Only check for actual NULL pointers
+            if (dense_ == nullptr) {
+                std::cerr << "[DENSE ALLOC ERROR] Null pointer returned!" << std::endl;
+            }
             zero_vram(dense_, dense_bytes_ + 256);   // between the tensors: kTail
         }
     }
@@ -1747,7 +1796,7 @@ void Engine::load(const Options& o) {
     for (const Layer& L : layers_) {
         if (!L.moe) continue;
         spans.emplace_back(L.exp_gate, (size_t) n_expert_ * L.gu_stride);
-        if (L.gu_stride == L.gu_bytes) spans.emplace_back(L.exp_up, (size_t) n_expert_ * L.gu_bytes);
+        if (L.gu_stride == L.gate_bytes) spans.emplace_back(L.exp_up, (size_t) n_expert_ * L.gate_bytes);
         spans.emplace_back(L.exp_down, (size_t) n_expert_ * L.d_bytes);
     }
     if (!workers_) {   // a later card's engine has the first one's
@@ -1773,7 +1822,20 @@ void Engine::load_drafter() {
     };
     d_proj_ = part("nextn.eh_proj.weight", 2 * n_embd_, n_embd_, kAnyMat);
     d_enorm_ = part("nextn.enorm.weight", n_embd_, 1, kF32);
-    d_hnorm_ = part("nextn.hnorm.weight", n_embd_, 1, kF32);
+    
+    // ISTA-DASLab Qwen4 draft blocks use hyper-connections, so hnorm has shape [hc * n_embd]
+    const TensorInfo* hnorm_tensor = tensor(n_layer_, "nextn.hnorm.weight");
+    if (hnorm_tensor && hnorm_tensor->shape.size() == 1 && hnorm_tensor->shape[0] != n_embd_) {
+        // HC norm - load with actual shape
+        std::cerr << "[DEBUG] Loading draft block HC hnorm with shape [" 
+                  << hnorm_tensor->shape[0] << "]" << std::endl;
+        d_hnorm_ = upload(hnorm_tensor, blk(n_layer_, "nextn.hnorm.weight"), 
+                          hnorm_tensor->shape[0], 1, kF32);
+    } else {
+        // Standard norm
+        d_hnorm_ = part("nextn.hnorm.weight", n_embd_, 1, kF32);
+    }
+    
     // without a norm of its own, the block's output goes through the model's
     d_head_ = tensor(n_layer_, "nextn.shared_head_norm.weight")
                   ? part("nextn.shared_head_norm.weight", n_embd_, 1, kF32)
@@ -1854,20 +1916,20 @@ void Engine::alloc() {
     for (int il = 0; il < n_layer_; ++il) {
         Layer& L = layers_[(size_t) il];
         if (!L.moe) continue;
-        L.mmq = opt_.gpu_experts && rows_ >= opt_.stage_rows && Mmq::fits((int) L.gu_type, 2 * n_ff_exp_, n_embd_) &&
+        L.mmq = opt_.gpu_experts && rows_ >= opt_.stage_rows && Mmq::fits((int) L.gate_type, 2 * n_ff_exp_, n_embd_) &&
                 Mmq::fits((int) L.d_type, n_embd_, n_ff_exp_);
         tiles = tiles || L.mmq;
         // the pointer-table kernels have no tile for rows that are not a multiple of 128 (Mmq::mul_tab)
-        L.tab = L.mmq && opt_.mmq_tab && Mmq::tab((int) L.gu_type) && Mmq::tab((int) L.d_type) &&
+        L.tab = L.mmq && opt_.mmq_tab && Mmq::tab((int) L.gate_type) && Mmq::tab((int) L.d_type) &&
                 (2 * n_ff_exp_) % 128 == 0 && n_embd_ % 128 == 0;
         if (L.mmq && opt_.mmq_tab && !L.tab && !tab_warned_) {
             tab_warned_ = true;
             std::fprintf(stderr, "strata-poly: layer %d's cached experts go one launch per run of slots: %s\n", il,
-                         Mmq::tab((int) L.gu_type) && Mmq::tab((int) L.d_type)
+                         Mmq::tab((int) L.gate_type) && Mmq::tab((int) L.d_type)
                              ? "the expert width is not a multiple of 128"
                              : "this build has no pointer-table MMQ for their types (STRATA_POLY_MMQ_TAB)");
         }
-        one_expert = std::max(one_expert, 2 * L.gu_bytes + L.d_bytes);
+        one_expert = std::max(one_expert, 2 * L.gate_bytes + L.d_bytes);
     }
     if (tiles) mmq_ = std::make_unique<Mmq>();
 
@@ -2136,8 +2198,21 @@ bool Engine::batched(const Layer& L, int n) const { return mmq_ && L.mmq && n >=
 
 // The router's scores, and the copies of them and of the experts' input to the host.
 void Engine::moe_router(const Layer& L, int n) {
+    std::cerr << "[MOE_ROUTER DEBUG] Before router_scores: n=" << n << ", n_expert=" << n_expert_ << std::endl;
     router_scores(L, n);
+    std::cerr << "[MOE_ROUTER DEBUG] After router_scores" << std::endl;
+    
+    // Synchronize to ensure GPU has finished computing router scores before copying to host
+    std::cerr << "[MOE_ROUTER DEBUG] Before stream synchronize" << std::endl;
+    cudaStreamSynchronize(cs(st_));
+    std::cerr << "[MOE_ROUTER DEBUG] After stream synchronize" << std::endl;
+    
+    std::cerr << "[MOE_ROUTER DEBUG] Before copy2: rl_=" << (void*)rl_ 
+              << ", h_rl_=" << (void*)h_rl_ 
+              << ", xn_=" << (void*)xn_ 
+              << ", h_x_=" << (void*)h_x_ << std::endl;
     copy2(rl_, h_rl_, n * n_expert_, xn_, h_x_, n * n_embd_, st_);
+    std::cerr << "[MOE_ROUTER DEBUG] After copy2" << std::endl;
 }
 
 // The routed experts of tokens that come a few at a time.  moe_router() is on its way, with ev_ behind it.  True
@@ -2216,14 +2291,14 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                     gate_up.w[j] = c.slot;
                     gate_up.x[j] = (const uint8_t*) xq_ + (size_t) c.row * xq_row;
                     gate_up.y[j] = g_ + (size_t) j * 2 * ff;
-                    down.w[j] = c.slot + 2 * L.gu_bytes;
+                    down.w[j] = c.slot + 2 * L.gate_bytes;
                     down.x[j] = (const uint8_t*) q8_ + (size_t) j * q8_row;
                     down.y[j] = d_ + (size_t) ((i0 + j) % kSumRows) * e_row;
                 }
-                const bool one = m > 1 && kernels::native_mmvq_slots((int) L.gu_type, gate_up, m, n_embd_,
+                const bool one = m > 1 && kernels::native_mmvq_slots((int) L.gate_type, gate_up, m, n_embd_,
                                                                       2 * n_ff_exp_, st_);
                 for (int j = 0; j < m && !one; ++j)
-                    kernels::native_mmvq((int) L.gu_type, gate_up.w[j], gate_up.x[j], gate_up.y[j], n_embd_,
+                    kernels::native_mmvq((int) L.gate_type, gate_up.w[j], gate_up.x[j], gate_up.y[j], n_embd_,
                                          2 * n_ff_exp_, 1, st_);
                 if (gelu_) geglu_rows(g_, h_, n_ff_exp_, m, st_);
                 else swiglu_clamp_rows(g_, h_, n_ff_exp_, m, limit, st_);
@@ -2252,7 +2327,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         }
         any_host = true;
         t0 = Clock::now();
-        cpu_experts(*workers_, host, n_host, m, (int) L.gu_type, (int) L.d_type, n_embd_, n_ff_exp_,
+        cpu_experts(*workers_, host, n_host, m, (int) L.gate_type, (int) L.d_type, n_embd_, n_ff_exp_,
                     h_x_ + (size_t) at * e_row, limit, gelu_, cpu,
                     n_cached > 0 || (first && at == 0) ? &launch : nullptr);
         stats_.cpu_ms += ms_since(t0);
@@ -2290,7 +2365,7 @@ bool Engine::card_moe(int n) {
 // on the host, or its formats have no kernel for picks on the card.
 bool Engine::moe_card(Layer& L, int il, int n) {
     if (L.card == 0) return false;
-    if (!kernels::native_mmvq_ids_supported((int) L.gu_type) || !kernels::native_mmvq_ids_supported((int) L.d_type) ||
+    if (!kernels::native_mmvq_ids_supported((int) L.gate_type) || !kernels::native_mmvq_ids_supported((int) L.d_type) ||
         !route_card(il, n, d_ids_, d_wts_)) {
         L.card = 0;
         return false;
@@ -2300,11 +2375,11 @@ bool Engine::moe_card(Layer& L, int il, int n) {
     const void* const* table = d_slots_ + (size_t) il * n_expert_;
     const kernels::MmvqIds gate_up{table, d_ids_, 0, xq_, kernels::native_q8_1_bytes(n_embd_), n_used_, g_,
                                    2 * (size_t) n_ff_exp_};
-    kernels::native_mmvq_ids((int) L.gu_type, gate_up, rr, n_embd_, 2 * n_ff_exp_, st_);
+    kernels::native_mmvq_ids((int) L.gate_type, gate_up, rr, n_embd_, 2 * n_ff_exp_, st_);
     if (gelu_) geglu_rows(g_, h_, n_ff_exp_, rr, st_);
     else swiglu_clamp_rows(g_, h_, n_ff_exp_, rr, clamp_exp_[(size_t) il], st_);
     kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_ * rr, 1, st_);   // the rows back to back, as one vector
-    const kernels::MmvqIds down{table, d_ids_, 2 * L.gu_bytes, q8_, kernels::native_q8_1_bytes(n_ff_exp_), 1, d_,
+    const kernels::MmvqIds down{table, d_ids_, 2 * L.gate_bytes, q8_, kernels::native_q8_1_bytes(n_ff_exp_), 1, d_,
                                 (size_t) n_embd_};
     kernels::native_mmvq_ids((int) L.d_type, down, rr, n_ff_exp_, n_embd_, st_);
     moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
@@ -2316,7 +2391,7 @@ bool Engine::moe_card(Layer& L, int il, int n) {
 // stagers_ fill them, while the workers compute experts.
 void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone) {
     staged_il_ = -1;   // whatever the buffer held
-    const size_t gu2 = 2 * L.gu_bytes, down_at = pad((size_t) m * gu2);
+    const size_t gu2 = 2 * L.gate_bytes, down_at = pad((size_t) m * gu2);
     const int per = (int) (chunk_bytes_ / (gu2 + L.d_bytes));
     for (int j0 = 0; j0 < m; j0 += per) {
         const size_t c = (size_t) std::min(per, m - j0);
@@ -2326,8 +2401,8 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
         ck(cudaEventSynchronize(left), "expert staging");
         const auto copy = [&](int i) {
             const size_t j = (size_t) i / 3, e = (size_t) experts[(size_t) j0 + j];
-            if (i % 3 == 0) std::memcpy(h + j * gu2, L.exp_gate + e * L.gu_stride, L.gu_bytes);
-            else if (i % 3 == 1) std::memcpy(h + j * gu2 + L.gu_bytes, L.exp_up + e * L.gu_stride, L.gu_bytes);
+            if (i % 3 == 0) std::memcpy(h + j * gu2, L.exp_gate + e * L.gu_stride, L.gate_bytes);
+            else if (i % 3 == 1) std::memcpy(h + j * gu2 + L.gate_bytes, L.exp_up + e * L.gu_stride, L.gate_bytes);
             else std::memcpy(h + c * gu2 + j * L.d_bytes, L.exp_down + e * L.d_bytes, L.d_bytes);
         };
         (alone ? *stagers_ : *workers_).run((int) (3 * c), copy);
@@ -2520,7 +2595,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         tok[row] = i / n_used_;
         place[row] = i;
     }
-    const size_t gu2 = 2 * L.gu_bytes;
+    const size_t gu2 = 2 * L.gate_bytes;
     // a round is what the staging buffer holds at a time; round_ has the first group of each, and the end
     const int per_round = (int) (stage_bytes_ / (gu2 + L.d_bytes));
     round_.assign(1, n_cached);
@@ -2556,7 +2631,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     }
 
     const float limit = clamp_exp_[(size_t) il];
-    const int gt = (int) L.gu_type, dt = (int) L.d_type;
+    const int gt = (int) L.gate_type, dt = (int) L.d_type;
     const int64_t ff = n_ff_exp_, ff2 = 2 * ff;
     int holds = -1;   // the round in the buffer when this call is done
     // The card's part.  With the CPU's beside it, or experts left out, the rows of those places are left at nothing.

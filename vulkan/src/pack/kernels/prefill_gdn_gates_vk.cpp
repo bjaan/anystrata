@@ -27,7 +27,7 @@ void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate
     if (T <= 0) return;
     (void) stream;
     // CUDA's constant, not a parameter: kernels.cu:23 declares HV = 48.
-    constexpr uint32_t HV = 48;
+    constexpr uint32_t HV = 32;
     // Tied to the compiled geometry: a change there must break this build.
     static_assert(HV == strata::core::kCompiledGeometry.ssm_v_heads, "this launcher is compiled for core/geometry.hpp");
     const uint64_t abo = strata_vk_compat::off(ab), dto = strata_vk_compat::off(dt), sso = strata_vk_compat::off(ssm_a);
