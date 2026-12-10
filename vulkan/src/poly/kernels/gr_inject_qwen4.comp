@@ -15,7 +15,7 @@
 layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) readonly buffer XQ { uint v[]; } bxq;     // [hc_dim] BF16 normalized activations
-layout(std430, binding = 1) readonly buffer WINJECT { uint v[]; } bwi; // [hc, hc_dim] BF16 weights
+layout(std430, binding = 1) readonly buffer WINJECT { float v[]; } bwi; // [hc, hc_dim] F32 weights
 layout(std430, binding = 2) buffer INJECT { float v[]; } bi;           // [hc] FP32 output
 
 layout(push_constant) uniform PC { 
@@ -55,11 +55,9 @@ void main() {
         const uint xq_bits = ((i & 1u) == 0u) ? (xq_word << 16u) : (xq_word & 0xFFFF0000u);
         const float xq_f32 = uintBitsToFloat(xq_bits);
         
-        // Load w_inject[c, i] as BF16, convert to FP32
+        // Load w_inject[c, i] as F32 (no conversion needed)
         const uint wj = wbase + i;
-        const uint w_word = bwi.v[wj >> 1u];
-        const uint w_bits = ((wj & 1u) == 0u) ? (w_word << 16u) : (w_word & 0xFFFF0000u);
-        const float w_f32 = uintBitsToFloat(w_bits);
+        const float w_f32 = bwi.v[wj];
         
         acc += xq_f32 * w_f32;
     }

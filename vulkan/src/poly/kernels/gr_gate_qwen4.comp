@@ -17,7 +17,7 @@
 layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) readonly buffer LQ { uint v[]; } blq;    // [hc_lr] BF16 (low-rank after SiLU)
-layout(std430, binding = 1) readonly buffer WUP { uint v[]; } bup;   // [hc_dim, hc_lr] BF16 weights
+layout(std430, binding = 1) readonly buffer WUP { float v[]; } bup;  // [hc_dim, hc_lr] F32 weights
 layout(std430, binding = 2) readonly buffer XN { float v[]; } bx;    // [hc_dim] FP32 normalized activations
 layout(std430, binding = 3) buffer GATED { float v[]; } bg;          // [hc_dim] FP32 output
 
@@ -68,11 +68,9 @@ void main() {
         const uint lq_bits = ((k & 1u) == 0u) ? (lq_word << 16u) : (lq_word & 0xFFFF0000u);
         const float lq_f32 = uintBitsToFloat(lq_bits);
         
-        // Load w_up[i, k] as BF16, convert to FP32
+        // Load w_up[i, k] as F32 (no conversion needed)
         const uint wj = wbase + k;
-        const uint w_word = bup.v[wj >> 1u];
-        const uint w_bits = ((wj & 1u) == 0u) ? (w_word << 16u) : (w_word & 0xFFFF0000u);
-        const float w_f32 = uintBitsToFloat(w_bits);
+        const float w_f32 = bup.v[wj];
         
         acc += lq_f32 * w_f32;
     }

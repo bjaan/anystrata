@@ -19,6 +19,7 @@ namespace strata::kernels {
 namespace strata::poly {
 
 constexpr size_t kQ8WorkRows = 2048;
+constexpr float kMinWeightSum = 6.103515625e-5f;   // the floor ggml's MoE graph puts under the gate sum
 
 void Qwen4Exp::load_geometry() {
     // Read basic geometry from GGUF metadata using base class helper
@@ -67,6 +68,10 @@ void Qwen4Exp::load_geometry() {
     
     n_rot_ = shape_i("rope.dimension_count");
     if (n_rot_ <= 0) n_rot_ = 64;  // default
+    
+    // Initialize SwiGLU clamp limits (required by moe() function)
+    clamp_exp_ = clamp_limits(gg_->get("swiglu_clamp_exp"), n_layer_);
+    clamp_shexp_ = gg_->get("swiglu_clamp_shexp") ? clamp_limits(gg_->get("swiglu_clamp_shexp"), n_layer_) : clamp_exp_;
 }
 
 void Qwen4Exp::load_layer(int il) {
@@ -140,13 +145,29 @@ void Qwen4Exp::load_layer(int il) {
               << ", type: " << B.hc_attn_norm.type << std::endl;
     
     std::cerr << "[DEBUG] Loading hc_attn_down_inject" << std::endl;
-    B.hc_attn_down_inject = mat("hc_attn_down_inject.weight", 
-                                 geometry_.hc * n_embd_, geometry_.hc_lr + geometry_.hc);
+    // Force dequantization to BF16 (kF32 triggers dequant->BF16 conversion in upload)
+    // This is needed because gr_down_qwen4 kernel expects BF16, not Q8_0 quantized data
+    const TensorInfo* down_inject_t = tensor(il, "hc_attn_down_inject.weight");
+    if (!down_inject_t) {
+        std::cerr << "[ERROR] tensor() returned null for " << blk(il, "hc_attn_down_inject.weight") << std::endl;
+        B.hc_attn_down_inject = Dev{};
+    } else {
+        B.hc_attn_down_inject = upload(down_inject_t, blk(il, "hc_attn_down_inject.weight"),
+                                        geometry_.hc * n_embd_, geometry_.hc_lr + geometry_.hc, kF32);
+    }
     std::cerr << "[DEBUG]   hc_attn_down_inject.p: " << (void*)B.hc_attn_down_inject.p 
               << ", type: " << B.hc_attn_down_inject.type << std::endl;
     
     std::cerr << "[DEBUG] Loading hc_attn_up" << std::endl;
-    B.hc_attn_up = mat("hc_attn_up.weight", geometry_.hc_lr, geometry_.hc * n_embd_);
+    // Force F32 dequantization for w_up (Q8_0 in GGUF) - gr_gate_qwen4 kernel expects F32 after our fix
+    const TensorInfo* attn_up_t = tensor(il, "hc_attn_up.weight");
+    if (!attn_up_t) {
+        std::cerr << "[ERROR] tensor() returned null for " << blk(il, "hc_attn_up.weight") << std::endl;
+        B.hc_attn_up = Dev{};
+    } else {
+        B.hc_attn_up = upload(attn_up_t, blk(il, "hc_attn_up.weight"),
+                             geometry_.hc_lr, geometry_.hc * n_embd_, kF32);
+    }
     std::cerr << "[DEBUG]   hc_attn_up.p: " << (void*)B.hc_attn_up.p 
               << ", type: " << B.hc_attn_up.type << std::endl;
     
@@ -154,16 +175,40 @@ void Qwen4Exp::load_layer(int il) {
     B.hc_ffn_norm = f32("hc_ffn_norm.weight", geometry_.hc * n_embd_);
     std::cerr << "[DEBUG]   hc_ffn_norm.p: " << (void*)B.hc_ffn_norm.p << std::endl;
     
-    B.hc_ffn_down_inject = mat("hc_ffn_down_inject.weight", 
-                                geometry_.hc * n_embd_, geometry_.hc_lr + geometry_.hc);
+    // Force dequantization to BF16 for FFN down_inject as well
+    const TensorInfo* ffn_down_inject_t = tensor(il, "hc_ffn_down_inject.weight");
+    if (!ffn_down_inject_t) {
+        std::cerr << "[ERROR] tensor() returned null for " << blk(il, "hc_ffn_down_inject.weight") << std::endl;
+        B.hc_ffn_down_inject = Dev{};
+    } else {
+        B.hc_ffn_down_inject = upload(ffn_down_inject_t, blk(il, "hc_ffn_down_inject.weight"),
+                                       geometry_.hc * n_embd_, geometry_.hc_lr + geometry_.hc, kF32);
+    }
     std::cerr << "[DEBUG]   hc_ffn_down_inject.p: " << (void*)B.hc_ffn_down_inject.p << std::endl;
     
-    B.hc_ffn_up = mat("hc_ffn_up.weight", geometry_.hc_lr, geometry_.hc * n_embd_);
+    // Force F32 dequantization for FFN w_up (Q8_0 in GGUF)
+    const TensorInfo* ffn_up_t = tensor(il, "hc_ffn_up.weight");
+    if (!ffn_up_t) {
+        std::cerr << "[ERROR] tensor() returned null for " << blk(il, "hc_ffn_up.weight") << std::endl;
+        B.hc_ffn_up = Dev{};
+    } else {
+        B.hc_ffn_up = upload(ffn_up_t, blk(il, "hc_ffn_up.weight"),
+                            geometry_.hc_lr, geometry_.hc * n_embd_, kF32);
+    }
     std::cerr << "[DEBUG]   hc_ffn_up.p: " << (void*)B.hc_ffn_up.p << std::endl;
     
     if (B.gdn) {
-        // Load fused attn_qkv_gate tensor
-        B.wqkv_gate = mat("attn_qkv_gate.weight", n_embd_, conv_dim_ + d_inner_);
+        // Load fused attn_qkv_gate tensor - force F32 dequantization (IQ4_XS in GGUF)
+        const TensorInfo* wqkv_t = tensor(il, "attn_qkv_gate.weight");
+        if (!wqkv_t) {
+            std::cerr << "[ERROR] tensor() returned null for " << blk(il, "attn_qkv_gate.weight") << std::endl;
+            B.wqkv_gate = Dev{};
+        } else {
+            B.wqkv_gate = upload(wqkv_t, blk(il, "attn_qkv_gate.weight"),
+                                n_embd_, conv_dim_ + d_inner_, kF32);
+            std::cerr << "[GDN LOAD DEBUG] wqkv_gate: p=" << (void*)B.wqkv_gate.p 
+                      << ", type=" << B.wqkv_gate.type << std::endl;
+        }
         
         // Load SSM tensors
         B.conv = f32("ssm_conv1d.weight", 4, conv_dim_);  // kConv = 4
@@ -174,18 +219,39 @@ void Qwen4Exp::load_layer(int il) {
         // We need to load it and then split it in gdn() computation
         const TensorInfo* beta_alpha = tensor(il, "ssm_beta_alpha.weight");
         if (beta_alpha) {
-            // Fused format: load as single tensor [n_embd, 2*v_heads]
-            B.alpha = mat("ssm_beta_alpha.weight", n_embd_, 2 * v_heads_);
+            // Fused format: load as single tensor [n_embd, 2*v_heads] - already BF16, but force F32 for consistency
+            B.alpha = upload(beta_alpha, blk(il, "ssm_beta_alpha.weight"),
+                           n_embd_, 2 * v_heads_, kF32);
             // For now, use alpha for both - gdn() will need to handle the split
             B.beta = B.alpha;
         } else {
             // Standard separate format
-            B.alpha = mat("ssm_alpha.weight", n_embd_, v_heads_);
-            B.beta = mat("ssm_beta.weight", n_embd_, v_heads_);
+            const TensorInfo* alpha_t = tensor(il, "ssm_alpha.weight");
+            const TensorInfo* beta_t = tensor(il, "ssm_beta.weight");
+            if (alpha_t) {
+                B.alpha = upload(alpha_t, blk(il, "ssm_alpha.weight"), n_embd_, v_heads_, kF32);
+            } else {
+                std::cerr << "[ERROR] tensor() returned null for " << blk(il, "ssm_alpha.weight") << std::endl;
+                B.alpha = Dev{};
+            }
+            if (beta_t) {
+                B.beta = upload(beta_t, blk(il, "ssm_beta.weight"), n_embd_, v_heads_, kF32);
+            } else {
+                std::cerr << "[ERROR] tensor() returned null for " << blk(il, "ssm_beta.weight") << std::endl;
+                B.beta = Dev{};
+            }
         }
         
         B.o_norm = f32("ssm_norm.weight", s_dim_);
-        B.wo = mat("ssm_out.weight", d_inner_, n_embd_);
+        
+        // Load ssm_out - force F32 dequantization (Q5_K in GGUF)
+        const TensorInfo* wo_t = tensor(il, "ssm_out.weight");
+        if (!wo_t) {
+            std::cerr << "[ERROR] tensor() returned null for " << blk(il, "ssm_out.weight") << std::endl;
+            B.wo = Dev{};
+        } else {
+            B.wo = upload(wo_t, blk(il, "ssm_out.weight"), d_inner_, n_embd_, kF32);
+        }
     } else {
         // Load QSA tensors (separate, not fused)
         B.wq = mat("attn_q.weight", n_embd_, (int64_t) 2 * n_head_ * head_dim_);
@@ -265,13 +331,13 @@ void Qwen4Exp::assign_scratch() {
 int Qwen4Exp::widest() const { return 0; }
 
 void Qwen4Exp::layer_head(Layer& L, int il, int n) {
-    std::cerr << "[DEBUG] layer_head() called: il=" << il << ", n=" << n << std::endl;
-    
     Block& B = blocks_[(size_t) il];
     
     // Hyper-connection read for attention half
-    std::cerr << "[DEBUG] Before gr_read_qwen4 (attn)" << std::endl;
-    
+    std::cerr << "[QWEN4_DEBUG] Before first gr_read_qwen4 (attention)" << std::endl;
+    std::cerr << "[QWEN4_DEBUG]   hc_attn_norm.p=" << (void*)B.hc_attn_norm.p 
+              << ", hc_attn_down_inject.p=" << (void*)B.hc_attn_down_inject.p
+              << ", hc_attn_up.p=" << (void*)B.hc_attn_up.p << std::endl;
     kernels::GrShapes shapes{geometry_.n_embd, geometry_.hc, geometry_.hc_lr};
     kernels::gr_read_qwen4(r_, 
                            static_cast<const float*>(B.hc_attn_norm.p), 
@@ -279,45 +345,69 @@ void Qwen4Exp::layer_head(Layer& L, int il, int n) {
                            static_cast<const uint16_t*>(B.hc_attn_up.p),
                            rms_eps_, shapes, gr_ws_,
                            xn_, nullptr, st_);
-    std::cerr << "[DEBUG] After gr_read_qwen4 (attn)" << std::endl;
+    std::cerr << "[QWEN4_DEBUG] After first gr_read_qwen4" << std::endl;
     
-    std::cerr << "[DEBUG] Before gdn/attn: B.gdn=" << B.gdn << ", n=" << n << std::endl;
-    if (B.gdn) {
-        std::cerr << "[DEBUG] Calling gdn()" << std::endl;
-        gdn(B, n);
-        std::cerr << "[DEBUG] After gdn()" << std::endl;
-    } else {
-        std::cerr << "[DEBUG] Calling attn()" << std::endl;
-        attn(B, pos_, n);
-        std::cerr << "[DEBUG] After attn()" << std::endl;
+    // Debug: Check xn_ right after gr_read_qwen4 with synchronization
+    cudaStreamSynchronize(cs(st_));
+    std::cerr << "[QWEN4_DEBUG] Synchronized after first gr_read_qwen4, checking xn_..." << std::endl;
+    {
+        std::vector<float> xn_host(n * n_embd_);
+        cudaMemcpy(xn_host.data(), xn_, n * n_embd_ * sizeof(float), cudaMemcpyDeviceToHost);
+        std::cerr << "[QWEN4_DEBUG]   xn_ after first gr_read_qwen4, first 5: ";
+        for (int i = 0; i < 5 && i < n * n_embd_; ++i) std::cerr << xn_host[i] << " ";
+        std::cerr << std::endl;
     }
     
-    std::cerr << "[DEBUG] Before axpy" << std::endl;
+    if (B.gdn) {
+        std::cerr << "[QWEN4_DEBUG] Calling gdn() for il=" << il << std::endl;
+        gdn(B, n);
+    } else {
+        std::cerr << "[QWEN4_DEBUG] Calling attn() for il=" << il << std::endl;
+        attn(B, pos_, n);
+    }
+    
+    // Debug: Check ao_ after attention/gdn computation
+    std::cerr << "[QWEN4_DEBUG] After attention/gdn, checking ao_..." << std::endl;
+    {
+        std::vector<float> ao_host(n * n_embd_);
+        cudaMemcpy(ao_host.data(), ao_, n * n_embd_ * sizeof(float), cudaMemcpyDeviceToHost);
+        std::cerr << "[QWEN4_DEBUG]   ao_ first 5: ";
+        for (int i = 0; i < 5 && i < n * n_embd_; ++i) std::cerr << ao_host[i] << " ";
+        std::cerr << std::endl;
+    }
+    
     axpy(ao_, 1.f, r_, n * n_embd_, true, st_);
-    std::cerr << "[DEBUG] After axpy" << std::endl;
 
     // Hyper-connection read for FFN half
-    std::cerr << "[DEBUG] Before second gr_read_qwen4 (FFN)" << std::endl;
     kernels::gr_read_qwen4(r_, 
                            static_cast<const float*>(B.hc_ffn_norm.p), 
                            static_cast<const uint16_t*>(B.hc_ffn_down_inject.p), 
                            static_cast<const uint16_t*>(B.hc_ffn_up.p),
                            rms_eps_, shapes, gr_ws_,
                            xn_, nullptr, st_);
-    std::cerr << "[DEBUG] After second gr_read_qwen4 (FFN)" << std::endl;
     
-    std::cerr << "[DEBUG] Before moe_router check: batched=" << batched(L, n) 
-              << ", L.mmq=" << (L.mmq ? "true" : "false") << std::endl;
+    // Debug: Check if xn_ has valid data after second gr_read_qwen4
+    std::cerr << "[QWEN4_DEBUG] After second gr_read_qwen4, checking xn_..." << std::endl;
+    cudaStreamSynchronize(cs(st_));  // Ensure GPU work is complete
+    std::cerr << "[QWEN4_DEBUG] GPU synchronized before checking xn_" << std::endl;
     
-    if (!batched(L, n)) {
-        std::cerr << "[DEBUG] Calling moe_router() - about to execute router_scores" << std::endl;
-        moe_router(L, n);
-        std::cerr << "[DEBUG] After moe_router()" << std::endl;
-    } else {
-        std::cerr << "[DEBUG] Skipping moe_router (batched mode)" << std::endl;
+    {
+        std::vector<float> xn_host(n * n_embd_);
+        cudaMemcpy(xn_host.data(), xn_, n * n_embd_ * sizeof(float), cudaMemcpyDeviceToHost);
+        std::cerr << "[QWEN4_DEBUG]   xn_ after second gr_read_qwen4, first 5: ";
+        for (int i = 0; i < 5 && i < n * n_embd_; ++i) std::cerr << xn_host[i] << " ";
+        std::cerr << std::endl;
     }
     
-    std::cerr << "[DEBUG] layer_head() complete for il=" << il << ", n=" << n << std::endl;
+    std::cerr << "[QWEN4_DEBUG] About to call moe_router for il=" << il 
+              << ", batched=" << (batched(L, n) ? "true" : "false") << std::endl;
+    if (!batched(L, n)) {
+        std::cerr << "[QWEN4_DEBUG] Calling moe_router() now..." << std::endl;
+        moe_router(L, n);
+        std::cerr << "[QWEN4_DEBUG] Returned from moe_router()" << std::endl;
+    }
+    
+    std::cerr << "[QWEN4_LAYER_HEAD] Completed successfully for il=" << il << std::endl;
 }
 
 void Qwen4Exp::layer_tail(Layer&, int il, int n) { 
@@ -332,13 +422,62 @@ void Qwen4Exp::layer_tail(Layer&, int il, int n) {
         return;
     }
     
+    // Debug: Check fo_ and r_ before axpy
+    std::cerr << "[QWEN4_LAYER_TAIL_DEBUG] Before axpy:" << std::endl;
+    {
+        std::vector<float> fo_host(n * n_embd_);
+        cudaMemcpy(fo_host.data(), fo_, n * n_embd_ * sizeof(float), cudaMemcpyDeviceToHost);
+        std::cerr << "[QWEN4_LAYER_TAIL_DEBUG]   fo_ first 5: ";
+        for (int i = 0; i < 5 && i < n * n_embd_; ++i) std::cerr << fo_host[i] << " ";
+        std::cerr << std::endl;
+        
+        std::vector<float> r_host(n * n_embd_);
+        cudaMemcpy(r_host.data(), r_, n * n_embd_ * sizeof(float), cudaMemcpyDeviceToHost);
+        std::cerr << "[QWEN4_LAYER_TAIL_DEBUG]   r_ first 5 (before): ";
+        for (int i = 0; i < 5 && i < n * n_embd_; ++i) std::cerr << r_host[i] << " ";
+        std::cerr << std::endl;
+    }
+    
     std::cerr << "[DEBUG] Before axpy in layer_tail" << std::endl;
     axpy(fo_, 1.f, r_, n * n_embd_, true, st_); 
     std::cerr << "[DEBUG] After axpy in layer_tail" << std::endl;
+    
+    // Debug: Check r_ after axpy
+    std::cerr << "[QWEN4_LAYER_TAIL_DEBUG] After axpy:" << std::endl;
+    {
+        std::vector<float> r_host(n * n_embd_);
+        cudaMemcpy(r_host.data(), r_, n * n_embd_ * sizeof(float), cudaMemcpyDeviceToHost);
+        std::cerr << "[QWEN4_LAYER_TAIL_DEBUG]   r_ first 5 (after): ";
+        for (int i = 0; i < 5 && i < n * n_embd_; ++i) std::cerr << r_host[i] << " ";
+        std::cerr << std::endl;
+    }
 }
 
 void Qwen4Exp::output_rows(int, int, float*) {}
-void Qwen4Exp::route(int, const float*, int32_t, int*, float*, float*) const {}
+void Qwen4Exp::route(int, const float* logits, int32_t, int* ids, float* w, float* probs) const {
+    // Compute softmax probabilities from logits
+    float mx = logits[0];
+    for (int e = 1; e < n_expert_; ++e) mx = std::max(mx, logits[e]);
+    double all = 0.0;
+    for (int e = 0; e < n_expert_; ++e) all += probs[e] = std::exp(logits[e] - mx);
+    const float inv = (float)(1.0 / all);
+    
+    // Select top-k experts and normalize weights
+    float sum = 0.f;
+    for (int k = 0; k < n_used_; ++k) {
+        int best = 0;
+        for (int e = 1; e < n_expert_; ++e)
+            if (probs[e] > probs[best]) best = e;
+        ids[k] = best;
+        w[k] = probs[best] * inv;
+        sum += w[k];
+        probs[best] = -1.f;  // Mark as used
+    }
+    
+    // Normalize weights to sum to 1
+    const float denom = std::max(sum, kMinWeightSum);
+    for (int k = 0; k < n_used_; ++k) w[k] /= denom;
+}
 bool Qwen4Exp::route_card(int, int, int32_t*, float*) { return false; }
 void Qwen4Exp::moe_shared(const Layer&, int, int) {}
 void Qwen4Exp::block_attend(int64_t, int) {}
@@ -413,6 +552,20 @@ void Qwen4Exp::alloc_caches() {
         }
     }
     
+    // Allocate KV cache for attention (QSA) layers
+    const size_t row = (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
+    for (size_t il = 0; il < layers_.size(); ++il) {
+        Block& B = blocks_[il];
+        
+        // Only allocate KV cache for non-GDN layers (QSA attention layers)
+        if (!B.gdn) {
+            B.keys = (uint16_t*) kv_alloc(row, 1);
+            B.vals = (uint16_t*) kv_alloc(row, 1);
+            std::cerr << "[ALLOC] Layer " << il << " (QSA): allocated KV cache, row=" 
+                      << row << " bytes" << std::endl;
+        }
+    }
+    
     std::cerr << "[ALLOC] State buffer allocation complete" << std::endl;
 }
 
@@ -432,9 +585,28 @@ void Qwen4Exp::gdn(Block& B, int n) {
     //   - z_: last d_inner_ columns (gate for GDN step)
     
     // Step 1: Linear projection with fused tensor
-    std::cerr << "[DEBUG] Before lin(wqkv_gate)" << std::endl;
+    std::cerr << "[GDN_STEP_DEBUG] Before lin(wqkv_gate)" << std::endl;
+    
+    // Debug: Check xn_ input to first lin
+    {
+        std::vector<float> xn_host(n * n_embd_);
+        cudaMemcpy(xn_host.data(), xn_, n * n_embd_ * sizeof(float), cudaMemcpyDeviceToHost);
+        std::cerr << "[GDN_STEP_DEBUG]   xn_ input first 5: ";
+        for (int i = 0; i < 5 && i < n * n_embd_; ++i) std::cerr << xn_host[i] << " ";
+        std::cerr << std::endl;
+    }
+    
     lin(B.wqkv_gate, xn_, proj_, n, xq_);
-    std::cerr << "[DEBUG] After lin(wqkv_gate)" << std::endl;
+    std::cerr << "[GDN_STEP_DEBUG] After lin(wqkv_gate)" << std::endl;
+    
+    // Debug: Check proj_ output from first lin
+    {
+        std::vector<float> proj_host(n * (conv_dim_ + d_inner_));
+        cudaMemcpy(proj_host.data(), proj_, n * (conv_dim_ + d_inner_) * sizeof(float), cudaMemcpyDeviceToHost);
+        std::cerr << "[GDN_STEP_DEBUG]   proj_ output first 5: ";
+        for (int i = 0; i < 5 && i < n * (conv_dim_ + d_inner_); ++i) std::cerr << proj_host[i] << " ";
+        std::cerr << std::endl;
+    }
     
     // Step 2: Split fused output into QKV (proj_) and gate (z_)
     // proj_ now contains [n, conv_dim_ + d_inner_]

@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <stdexcept>
+#include <iostream>
 
 namespace strata::poly {
 namespace {
@@ -32,8 +33,26 @@ void store_f16(const float* x, uint16_t* cache, int n, int64_t pos, int rows, vo
     const size_t all = (size_t)n * (size_t)rows;
     if (n % 2 || (all % 2) || ((size_t)pos * (size_t)n) % 2)
         throw std::invalid_argument("store_f16: an odd element offset cannot be word-addressed here");
+    
+    // Validate pos to prevent overflow in offset calculation
+    if (pos < 0) {
+        throw std::invalid_argument("store_f16: negative position " + std::to_string(pos));
+    }
+    
     const uint64_t xo = strata_vk_compat::off(x);
-    const uint64_t co = strata_vk_compat::off(cache) + (uint64_t)pos * (uint64_t)n * 2;
+    // Calculate byte offset safely, checking for potential overflow
+    const uint64_t pos_bytes = (uint64_t)pos * (uint64_t)n * 2;
+    
+    // Debug: Check the values
+    std::cerr << "[STORE_F16_DEBUG] x=" << (void*)x << ", cache=" << (void*)cache 
+              << ", n=" << n << ", pos=" << pos << ", rows=" << rows << std::endl;
+    std::cerr << "[STORE_F16_DEBUG]   xo=" << xo << ", pos_bytes=" << pos_bytes << std::endl;
+    
+    if (pos < 0 || pos_bytes / ((uint64_t)n * 2) != (uint64_t)pos) {
+        throw std::invalid_argument("store_f16: position overflow in offset calculation");
+    }
+    const uint64_t co = strata_vk_compat::off(cache) + pos_bytes;
+    std::cerr << "[STORE_F16_DEBUG]   co=" << co << std::endl;
     const uint32_t words = (uint32_t)(all / 2);
     const uint64_t bufs[2] = {xo, co};
     // x's bound rounds up to a whole word so the last thread's second read is in range

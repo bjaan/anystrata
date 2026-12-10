@@ -1,0 +1,33 @@
+#version 450
+
+// gr_mean_qwen4.comp - Compute mean across hyper-connection streams
+// Input: gated [hc, n_embd] (FP32)
+// Output: mixed [n_embd] (FP32)
+// Operation: mixed[d] = mean(gated[0][d], gated[1][d], ..., gated[hc-1][d])
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) buffer GatedBuffer {
+    float gated[];
+};
+
+layout(set = 0, binding = 1) buffer MixedBuffer {
+    float mixed[];
+};
+
+layout(push_constant) uniform PushConstants {
+    int n_embd;
+    int hc;
+} pc;
+
+void main() {
+    uint d = gl_GlobalInvocationID.x;
+    if (d >= uint(pc.n_embd)) return;
+    
+    // Compute mean across all hyper-connection streams
+    float sum = 0.0;
+    for (int c = 0; c < pc.hc; ++c) {
+        sum += gated[c * pc.n_embd + d];
+    }
+    mixed[d] = sum / float(pc.hc);
+}

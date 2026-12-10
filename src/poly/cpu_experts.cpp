@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstring>
 #include <immintrin.h>
+#include <iostream>
 #include <mutex>
 #include <numeric>
 
@@ -157,6 +158,7 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     const size_t h_bytes = ggml_row_size(td->vec_dot_type, n_ff);
 
     // The workers get these through the pointers below: a thread_local named in their code would be their own.
+    std::cerr << "[CPU_EXPERTS_DEBUG] Entering cpu_experts function" << std::endl;
     static thread_local std::vector<uint8_t> act, hq;
     static thread_local std::vector<float> h;
     static thread_local std::vector<int> by, run;
