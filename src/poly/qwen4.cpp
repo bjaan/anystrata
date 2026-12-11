@@ -75,15 +75,10 @@ void Qwen4Exp::load_geometry() {
 }
 
 void Qwen4Exp::load_layer(int il) {
-    std::cerr << "[DEBUG] load_layer() called: il=" << il 
-              << ", layers_.size()=" << layers_.size()
-              << ", blocks_.size()=" << blocks_.size() << std::endl;
     
     Layer& L = layers_[(size_t) il];
-    std::cerr << "[DEBUG] Got layers_ reference" << std::endl;
     
     Block& B = blocks_[(size_t) il];
-    std::cerr << "[DEBUG] Got blocks_ reference" << std::endl;
     
     // Determine if this is a GDN or QSA layer based on qsa_interval
     // Safety check: ensure qsa_interval_ is initialized
@@ -97,11 +92,8 @@ void Qwen4Exp::load_layer(int il) {
     
     if (is_draft) {
         B.gdn = false;  // Draft blocks use QSA attention
-        std::cerr << "[DEBUG] Layer " << il << " type: DRAFT/QSA" << std::endl;
     } else {
         B.gdn = (il % qsa_interval_) != (qsa_interval_ - 1);
-        std::cerr << "[DEBUG] Layer " << il << " type: " << (B.gdn ? "GDN" : "QSA") 
-                  << " (qsa_interval=" << qsa_interval_ << ")" << std::endl;
     }
     
     auto mat = [&](const char* n, int64_t a, int64_t b) { 
@@ -124,11 +116,7 @@ void Qwen4Exp::load_layer(int il) {
         
         // Special debug logging for layer 0
         if (il == 0) {
-            std::cerr << "[DEBUG LAYER 0] Loading " << blk(il, n) << std::endl;
-            std::cerr << "[DEBUG LAYER 0]   TensorInfo: " << (void*)t 
-                      << ", shape=[" << t->shape[0] << "]" << std::endl;
-            std::cerr << "[DEBUG LAYER 0]   Calling upload(t=" << (void*)t 
-                      << ", name=" << blk(il, n) << ", a=" << a << ", b=" << b << ")" << std::endl;
+            // Debug logging removed
         }
         
         Dev d = upload(t, blk(il, n), a, b, kF32);
@@ -139,12 +127,8 @@ void Qwen4Exp::load_layer(int il) {
     
     // Load hyper-connection tensors (fused layout)
     // Note: These are stored as Dev objects, not WeightRef pointers
-    std::cerr << "[DEBUG] Loading hc_attn_norm" << std::endl;
     B.hc_attn_norm = f32("hc_attn_norm.weight", geometry_.hc * n_embd_);
-    std::cerr << "[DEBUG]   hc_attn_norm.p: " << (void*)B.hc_attn_norm.p 
-              << ", type: " << B.hc_attn_norm.type << std::endl;
     
-    std::cerr << "[DEBUG] Loading hc_attn_down_inject" << std::endl;
     // Force dequantization to BF16 (kF32 triggers dequant->BF16 conversion in upload)
     // This is needed because gr_down_qwen4 kernel expects BF16, not Q8_0 quantized data
     const TensorInfo* down_inject_t = tensor(il, "hc_attn_down_inject.weight");
@@ -155,10 +139,7 @@ void Qwen4Exp::load_layer(int il) {
         B.hc_attn_down_inject = upload(down_inject_t, blk(il, "hc_attn_down_inject.weight"),
                                         geometry_.hc * n_embd_, geometry_.hc_lr + geometry_.hc, kF32);
     }
-    std::cerr << "[DEBUG]   hc_attn_down_inject.p: " << (void*)B.hc_attn_down_inject.p 
-              << ", type: " << B.hc_attn_down_inject.type << std::endl;
     
-    std::cerr << "[DEBUG] Loading hc_attn_up" << std::endl;
     // Force F32 dequantization for w_up (Q8_0 in GGUF) - gr_gate_qwen4 kernel expects F32 after our fix
     const TensorInfo* attn_up_t = tensor(il, "hc_attn_up.weight");
     if (!attn_up_t) {
@@ -168,12 +149,8 @@ void Qwen4Exp::load_layer(int il) {
         B.hc_attn_up = upload(attn_up_t, blk(il, "hc_attn_up.weight"),
                              geometry_.hc_lr, geometry_.hc * n_embd_, kF32);
     }
-    std::cerr << "[DEBUG]   hc_attn_up.p: " << (void*)B.hc_attn_up.p 
-              << ", type: " << B.hc_attn_up.type << std::endl;
     
-    std::cerr << "[DEBUG] Loading FFN hyper-connection tensors" << std::endl;
     B.hc_ffn_norm = f32("hc_ffn_norm.weight", geometry_.hc * n_embd_);
-    std::cerr << "[DEBUG]   hc_ffn_norm.p: " << (void*)B.hc_ffn_norm.p << std::endl;
     
     // Force dequantization to BF16 for FFN down_inject as well
     const TensorInfo* ffn_down_inject_t = tensor(il, "hc_ffn_down_inject.weight");
@@ -184,7 +161,6 @@ void Qwen4Exp::load_layer(int il) {
         B.hc_ffn_down_inject = upload(ffn_down_inject_t, blk(il, "hc_ffn_down_inject.weight"),
                                        geometry_.hc * n_embd_, geometry_.hc_lr + geometry_.hc, kF32);
     }
-    std::cerr << "[DEBUG]   hc_ffn_down_inject.p: " << (void*)B.hc_ffn_down_inject.p << std::endl;
     
     // Force F32 dequantization for FFN w_up (Q8_0 in GGUF)
     const TensorInfo* ffn_up_t = tensor(il, "hc_ffn_up.weight");
@@ -195,7 +171,6 @@ void Qwen4Exp::load_layer(int il) {
         B.hc_ffn_up = upload(ffn_up_t, blk(il, "hc_ffn_up.weight"),
                             geometry_.hc_lr, geometry_.hc * n_embd_, kF32);
     }
-    std::cerr << "[DEBUG]   hc_ffn_up.p: " << (void*)B.hc_ffn_up.p << std::endl;
     
     if (B.gdn) {
         // Load fused attn_qkv_gate tensor - force F32 dequantization (IQ4_XS in GGUF)
@@ -206,8 +181,6 @@ void Qwen4Exp::load_layer(int il) {
         } else {
             B.wqkv_gate = upload(wqkv_t, blk(il, "attn_qkv_gate.weight"),
                                 n_embd_, conv_dim_ + d_inner_, kF32);
-            std::cerr << "[GDN LOAD DEBUG] wqkv_gate: p=" << (void*)B.wqkv_gate.p 
-                      << ", type=" << B.wqkv_gate.type << std::endl;
         }
         
         // Load SSM tensors
@@ -334,10 +307,6 @@ void Qwen4Exp::layer_head(Layer& L, int il, int n) {
     Block& B = blocks_[(size_t) il];
     
     // Hyper-connection read for attention half
-    std::cerr << "[QWEN4_DEBUG] Before first gr_read_qwen4 (attention)" << std::endl;
-    std::cerr << "[QWEN4_DEBUG]   hc_attn_norm.p=" << (void*)B.hc_attn_norm.p 
-              << ", hc_attn_down_inject.p=" << (void*)B.hc_attn_down_inject.p
-              << ", hc_attn_up.p=" << (void*)B.hc_attn_up.p << std::endl;
     kernels::GrShapes shapes{geometry_.n_embd, geometry_.hc, geometry_.hc_lr};
     kernels::gr_read_qwen4(r_, 
                            static_cast<const float*>(B.hc_attn_norm.p), 
@@ -345,36 +314,18 @@ void Qwen4Exp::layer_head(Layer& L, int il, int n) {
                            static_cast<const uint16_t*>(B.hc_attn_up.p),
                            rms_eps_, shapes, gr_ws_,
                            xn_, nullptr, st_);
-    std::cerr << "[QWEN4_DEBUG] After first gr_read_qwen4" << std::endl;
     
     // Debug: Check xn_ right after gr_read_qwen4 with synchronization
     cudaStreamSynchronize(cs(st_));
-    std::cerr << "[QWEN4_DEBUG] Synchronized after first gr_read_qwen4, checking xn_..." << std::endl;
-    {
-        std::vector<float> xn_host(n * n_embd_);
-        cudaMemcpy(xn_host.data(), xn_, n * n_embd_ * sizeof(float), cudaMemcpyDeviceToHost);
-        std::cerr << "[QWEN4_DEBUG]   xn_ after first gr_read_qwen4, first 5: ";
-        for (int i = 0; i < 5 && i < n * n_embd_; ++i) std::cerr << xn_host[i] << " ";
-        std::cerr << std::endl;
-    }
+    // Debug output removed
     
     if (B.gdn) {
-        std::cerr << "[QWEN4_DEBUG] Calling gdn() for il=" << il << std::endl;
         gdn(B, n);
     } else {
-        std::cerr << "[QWEN4_DEBUG] Calling attn() for il=" << il << std::endl;
         attn(B, pos_, n);
     }
     
-    // Debug: Check ao_ after attention/gdn computation
-    std::cerr << "[QWEN4_DEBUG] After attention/gdn, checking ao_..." << std::endl;
-    {
-        std::vector<float> ao_host(n * n_embd_);
-        cudaMemcpy(ao_host.data(), ao_, n * n_embd_ * sizeof(float), cudaMemcpyDeviceToHost);
-        std::cerr << "[QWEN4_DEBUG]   ao_ first 5: ";
-        for (int i = 0; i < 5 && i < n * n_embd_; ++i) std::cerr << ao_host[i] << " ";
-        std::cerr << std::endl;
-    }
+    // Debug output removed
     
     axpy(ao_, 1.f, r_, n * n_embd_, true, st_);
 
@@ -387,34 +338,16 @@ void Qwen4Exp::layer_head(Layer& L, int il, int n) {
                            xn_, nullptr, st_);
     
     // Debug: Check if xn_ has valid data after second gr_read_qwen4
-    std::cerr << "[QWEN4_DEBUG] After second gr_read_qwen4, checking xn_..." << std::endl;
     cudaStreamSynchronize(cs(st_));  // Ensure GPU work is complete
-    std::cerr << "[QWEN4_DEBUG] GPU synchronized before checking xn_" << std::endl;
     
-    {
-        std::vector<float> xn_host(n * n_embd_);
-        cudaMemcpy(xn_host.data(), xn_, n * n_embd_ * sizeof(float), cudaMemcpyDeviceToHost);
-        std::cerr << "[QWEN4_DEBUG]   xn_ after second gr_read_qwen4, first 5: ";
-        for (int i = 0; i < 5 && i < n * n_embd_; ++i) std::cerr << xn_host[i] << " ";
-        std::cerr << std::endl;
-    }
+    // Debug output removed
     
-    std::cerr << "[QWEN4_DEBUG] About to call moe_router for il=" << il 
-              << ", batched=" << (batched(L, n) ? "true" : "false") << std::endl;
-    if (!batched(L, n)) {
-        std::cerr << "[QWEN4_DEBUG] Calling moe_router() now..." << std::endl;
+              if (!batched(L, n)) {
         moe_router(L, n);
-        std::cerr << "[QWEN4_DEBUG] Returned from moe_router()" << std::endl;
     }
-    
-    std::cerr << "[QWEN4_LAYER_HEAD] Completed successfully for il=" << il << std::endl;
 }
 
 void Qwen4Exp::layer_tail(Layer&, int il, int n) { 
-    std::cerr << "[DEBUG] layer_tail() called: il=" << il << ", n=" << n 
-              << ", fo_=" << (void*)fo_ 
-              << ", r_=" << (void*)r_ 
-              << ", n_embd=" << n_embd_ << std::endl;
     
     if (!fo_ || !r_) {
         std::cerr << "[ERROR] layer_tail(): Null pointer! fo_=" << (void*)fo_ 
@@ -422,35 +355,11 @@ void Qwen4Exp::layer_tail(Layer&, int il, int n) {
         return;
     }
     
-    // Debug: Check fo_ and r_ before axpy
-    std::cerr << "[QWEN4_LAYER_TAIL_DEBUG] Before axpy:" << std::endl;
-    {
-        std::vector<float> fo_host(n * n_embd_);
-        cudaMemcpy(fo_host.data(), fo_, n * n_embd_ * sizeof(float), cudaMemcpyDeviceToHost);
-        std::cerr << "[QWEN4_LAYER_TAIL_DEBUG]   fo_ first 5: ";
-        for (int i = 0; i < 5 && i < n * n_embd_; ++i) std::cerr << fo_host[i] << " ";
-        std::cerr << std::endl;
-        
-        std::vector<float> r_host(n * n_embd_);
-        cudaMemcpy(r_host.data(), r_, n * n_embd_ * sizeof(float), cudaMemcpyDeviceToHost);
-        std::cerr << "[QWEN4_LAYER_TAIL_DEBUG]   r_ first 5 (before): ";
-        for (int i = 0; i < 5 && i < n * n_embd_; ++i) std::cerr << r_host[i] << " ";
-        std::cerr << std::endl;
-    }
+    // Debug output removed
     
-    std::cerr << "[DEBUG] Before axpy in layer_tail" << std::endl;
     axpy(fo_, 1.f, r_, n * n_embd_, true, st_); 
-    std::cerr << "[DEBUG] After axpy in layer_tail" << std::endl;
     
-    // Debug: Check r_ after axpy
-    std::cerr << "[QWEN4_LAYER_TAIL_DEBUG] After axpy:" << std::endl;
-    {
-        std::vector<float> r_host(n * n_embd_);
-        cudaMemcpy(r_host.data(), r_, n * n_embd_ * sizeof(float), cudaMemcpyDeviceToHost);
-        std::cerr << "[QWEN4_LAYER_TAIL_DEBUG]   r_ first 5 (after): ";
-        for (int i = 0; i < 5 && i < n * n_embd_; ++i) std::cerr << r_host[i] << " ";
-        std::cerr << std::endl;
-    }
+    // Debug output removed
 }
 
 void Qwen4Exp::output_rows(int, int, float*) {}
@@ -521,34 +430,19 @@ void Qwen4Exp::alloc_caches() {
               << ", total past: " << (total_past_bytes / 1024 / 1024) << " MB"
               << ", total s: " << (total_s_bytes / 1024 / 1024) << " MB" << std::endl;
     
-    // Allocate contiguous blocks in VRAM for all state buffers
-    float* past_base = nullptr;
-    float* s_base = nullptr;
-    
-    if (total_past_bytes > 0) {
-        past_base = (float*) kv_alloc(total_past_bytes, 1);
-        std::cerr << "[ALLOC] Allocated past base in VRAM: " << (void*)past_base << std::endl;
-    }
-    
-    if (total_s_bytes > 0) {
-        s_base = (float*) kv_alloc(total_s_bytes, 1);
-        std::cerr << "[ALLOC] Allocated s base in VRAM: " << (void*)s_base << std::endl;
-    }
-    
-    // Now assign pointers to each layer's buffers
-    size_t past_offset = 0, s_offset = 0;
+    // Assign each GDN layer's past/s buffers as pointers INTO the state_ buffer.
+    // state_ is allocated by Engine::alloc() with rec_n_ floats = sum of all GDN layers'
+    // (3*conv_dim + v_heads*s_dim*s_dim), in layer order. The snap/speculation code computes
+    // (B.past - state_) to get the float offset within state_, so B.past/B.s MUST point into it.
+    float* state_offset = state_;
     for (size_t il = 0; il < layers_.size(); ++il) {
         Block& B = blocks_[il];
         
         if (B.gdn) {
-            size_t past_bytes = 3 * conv_dim_ * sizeof(float);
-            size_t s_bytes = v_heads_ * s_dim_ * s_dim_ * sizeof(float);
-            
-            B.past = past_base ? past_base + (past_offset / sizeof(float)) : nullptr;
-            B.s = s_base ? s_base + (s_offset / sizeof(float)) : nullptr;
-            
-            past_offset += past_bytes;
-            s_offset += s_bytes;
+            B.past = state_offset;
+            state_offset += 3 * conv_dim_;
+            B.s = state_offset;
+            state_offset += v_heads_ * s_dim_ * s_dim_;
         }
     }
     
@@ -561,8 +455,6 @@ void Qwen4Exp::alloc_caches() {
         if (!B.gdn) {
             B.keys = (uint16_t*) kv_alloc(row, 1);
             B.vals = (uint16_t*) kv_alloc(row, 1);
-            std::cerr << "[ALLOC] Layer " << il << " (QSA): allocated KV cache, row=" 
-                      << row << " bytes" << std::endl;
         }
     }
     
@@ -577,7 +469,6 @@ const int32_t* Qwen4Exp::turns(int64_t pos, int n, int64_t* first) {
 }
 
 void Qwen4Exp::gdn(Block& B, int n) {
-    std::cerr << "[DEBUG] gdn() called with n=" << n << std::endl;
     
     // Fused attn_qkv_gate: [n_embd, conv_dim_ + d_inner_]
     // Output will be [n, conv_dim_ + d_inner_], which we need to split into:
@@ -585,28 +476,13 @@ void Qwen4Exp::gdn(Block& B, int n) {
     //   - z_: last d_inner_ columns (gate for GDN step)
     
     // Step 1: Linear projection with fused tensor
-    std::cerr << "[GDN_STEP_DEBUG] Before lin(wqkv_gate)" << std::endl;
     
     // Debug: Check xn_ input to first lin
-    {
-        std::vector<float> xn_host(n * n_embd_);
-        cudaMemcpy(xn_host.data(), xn_, n * n_embd_ * sizeof(float), cudaMemcpyDeviceToHost);
-        std::cerr << "[GDN_STEP_DEBUG]   xn_ input first 5: ";
-        for (int i = 0; i < 5 && i < n * n_embd_; ++i) std::cerr << xn_host[i] << " ";
-        std::cerr << std::endl;
-    }
+    // Debug output removed
     
     lin(B.wqkv_gate, xn_, proj_, n, xq_);
-    std::cerr << "[GDN_STEP_DEBUG] After lin(wqkv_gate)" << std::endl;
     
-    // Debug: Check proj_ output from first lin
-    {
-        std::vector<float> proj_host(n * (conv_dim_ + d_inner_));
-        cudaMemcpy(proj_host.data(), proj_, n * (conv_dim_ + d_inner_) * sizeof(float), cudaMemcpyDeviceToHost);
-        std::cerr << "[GDN_STEP_DEBUG]   proj_ output first 5: ";
-        for (int i = 0; i < 5 && i < n * (conv_dim_ + d_inner_); ++i) std::cerr << proj_host[i] << " ";
-        std::cerr << std::endl;
-    }
+    // Debug output removed
     
     // Step 2: Split fused output into QKV (proj_) and gate (z_)
     // proj_ now contains [n, conv_dim_ + d_inner_]
@@ -615,32 +491,15 @@ void Qwen4Exp::gdn(Block& B, int n) {
     
     // For simplicity, we'll assume proj_ has enough space and we can work with offsets
     // The gate/z part starts at offset conv_dim_ in each row
-    std::cerr << "[GDN DEBUG] Calculating z_buf: proj_=" << (void*)proj_ 
-              << ", n=" << n 
-              << ", conv_dim_=" << conv_dim_ << std::endl;
     float* z_buf = proj_ + (size_t) n * conv_dim_;  // Point to the gate part
-    std::cerr << "[GDN DEBUG] z_buf calculated as: " << (void*)z_buf 
-              << " (offset from proj_: " << ((char*)z_buf - (char*)proj_) << " bytes)" << std::endl;
     
     // Step 3: Linear projections for alpha and beta
-    std::cerr << "[GDN DEBUG] Before lin(alpha): xn_=" << (void*)xn_ 
-              << ", alpha_=" << (void*)alpha_ 
-              << ", n=" << n << std::endl;
     lin(B.alpha, xn_, alpha_, n, xq_);
-    std::cerr << "[GDN DEBUG] After lin(alpha): alpha_=" << (void*)alpha_ << std::endl;
     
-    std::cerr << "[GDN DEBUG] Before lin(beta): xn_=" << (void*)xn_ 
-              << ", beta_=" << (void*)beta_ << std::endl;
     lin(B.beta, xn_, beta_, n, xq_);
-    std::cerr << "[GDN DEBUG] After lin(beta): beta_=" << (void*)beta_ << std::endl;
     
     // Log the actual pointer values that will be passed to gdn_step
-    std::cerr << "[GDN DEBUG] Pointers for gdn_step:" << std::endl;
-    std::cerr << "[GDN DEBUG]   qkv_=" << (void*)qkv_ 
-              << ", alpha_=" << (void*)alpha_ 
-              << ", beta_=" << (void*)beta_ << std::endl;
-    std::cerr << "[GDN DEBUG]   z_buf=" << (void*)z_buf 
-              << ", gated_=" << (void*)gated_ << std::endl;
+    // Debug logging removed
     
     // Step 4: Convolution and activation
     // conv4_silu expects proj_ to contain QKV data (conv_dim_ wide per row)

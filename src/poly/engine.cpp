@@ -1097,13 +1097,8 @@ Dev Engine::upload(const TensorInfo* t, const std::string& name, int64_t n_in, i
     static bool debug_layer0 = false;
     if (!debug_layer0 && name.find("blk.0.hc_attn_norm") != std::string::npos) {
         debug_layer0 = true;
-        std::cerr << "[UPLOAD DEBUG] First call for blk.0.hc_attn_norm.weight" << std::endl;
-        std::cerr << "[UPLOAD DEBUG]   dense_: " << (void*)dense_ << std::endl;
-        std::cerr << "[UPLOAD DEBUG]   dense_at_: " << dense_at_ << std::endl;
-        std::cerr << "[UPLOAD DEBUG]   dense_bytes_: " << dense_bytes_ << std::endl;
     } else if (debug_layer0 && name.find("blk.0.") != std::string::npos) {
-        std::cerr << "[UPLOAD DEBUG] " << name << ": dense_at_=" << dense_at_ 
-                  << ", returning p=" << (void*)(dense_ ? dense_ + dense_at_ : nullptr) << std::endl;
+        // Debug logging removed
     }
     
     if (!t) throw std::runtime_error("the GGUF has no tensor " + name);
@@ -1145,9 +1140,7 @@ Dev Engine::upload(const TensorInfo* t, const std::string& name, int64_t n_in, i
     
     // DEBUG: Log upload decision for fused tensors
     if (name.find("down_inject") != std::string::npos) {
-        std::cerr << "[UPLOAD DEBUG] " << name << ": want=" << want 
-                  << ", src_type=" << t->type << ", as_is=" << (as_is ? "true" : "false")
-                  << ", out_type=" << type << std::endl;
+        // Debug logging removed
     }
     const size_t out = as_is ? bytes : count * (type == kTypeF32 ? sizeof(float) : sizeof(uint16_t));
     if (type == kTypeBF16) bf16_max_ = std::max(bf16_max_, count);
@@ -1714,16 +1707,11 @@ void Engine::load(const Options& o) {
             if (runs(il)) load_layer(il);
         if (hi_ == n_layer_) {
             // Check for hyper-connection output (ISTA-DASLab Qwen4) vs standard output
-            std::cerr << "[DEBUG] Checking for output_hc_norm.weight" << std::endl;
             const TensorInfo* hc_norm = gg_->find("output_hc_norm.weight");
-            std::cerr << "[DEBUG] hc_norm found: " << (hc_norm ? "yes" : "no") << std::endl;
             if (hc_norm) {
                 // Hyper-connection output structure - load the HC norm tensor
                 // HC norm has shape [hc * n_embd], not [n_embd]
-                std::cerr << "[DEBUG] Loading output_hc_norm.weight with shape [" 
-                          << (hc_norm->shape[0]) << "]" << std::endl;
                 out_norm_ = upload(hc_norm, "output_hc_norm.weight", hc_norm->shape[0], 1, kF32);
-                std::cerr << "[DEBUG] Successfully loaded output_hc_norm.weight" << std::endl;
             } else {
                 // Standard output norm
                 const TensorInfo* norm = gg_->find("output_norm.weight");
@@ -1834,8 +1822,6 @@ void Engine::load_drafter() {
     const TensorInfo* hnorm_tensor = tensor(n_layer_, "nextn.hnorm.weight");
     if (hnorm_tensor && hnorm_tensor->shape.size() == 1 && hnorm_tensor->shape[0] != n_embd_) {
         // HC norm - load with actual shape
-        std::cerr << "[DEBUG] Loading draft block HC hnorm with shape [" 
-                  << hnorm_tensor->shape[0] << "]" << std::endl;
         d_hnorm_ = upload(hnorm_tensor, blk(n_layer_, "nextn.hnorm.weight"), 
                           hnorm_tensor->shape[0], 1, kF32);
     } else {
@@ -2200,16 +2186,11 @@ void Engine::lin(const Dev& w, const float* x, float* y, int n, const void* xq, 
 }
 
 void Engine::router_scores(const Layer& L, int n) { 
-    std::cerr << "[ROUTER_DEBUG] router_scores: gate_inp.p=" << (void*)L.gate_inp.p 
-              << ", type=" << L.gate_inp.type
-              << ", n_in=" << L.gate_inp.n_in << ", n_out=" << L.gate_inp.n_out << std::endl;
     
     // Debug: Check xn_ before router computation
-    std::cerr << "[ROUTER_DEBUG] Checking xn_ input:" << std::endl;
     {
         std::vector<float> xn_host(n * n_embd_);
         cudaMemcpy(xn_host.data(), xn_, n * n_embd_ * sizeof(float), cudaMemcpyDeviceToHost);
-        std::cerr << "[ROUTER_DEBUG]   xn_ first 5: ";
         for (int i = 0; i < 5 && i < n * n_embd_; ++i) std::cerr << xn_host[i] << " ";
         std::cerr << std::endl;
     }
@@ -2219,30 +2200,17 @@ void Engine::router_scores(const Layer& L, int n) {
 
 bool Engine::batched(const Layer& L, int n) const { 
     bool result = mmq_ && L.mmq && n >= opt_.stage_rows;
-    std::cerr << "[BATCHED_DEBUG] batched(): mmq_=" << (mmq_ ? "true" : "false") 
-              << ", L.mmq=" << (L.mmq ? "true" : "false")
-              << ", n=" << n << ", stage_rows=" << opt_.stage_rows
-              << " => " << (result ? "true" : "false") << std::endl;
     return result;
 }
 
 // The router's scores, and the copies of them and of the experts' input to the host.
 void Engine::moe_router(const Layer& L, int n) {
-    std::cerr << "[MOE_ROUTER DEBUG] Before router_scores: n=" << n << ", n_expert=" << n_expert_ << std::endl;
     router_scores(L, n);
-    std::cerr << "[MOE_ROUTER DEBUG] After router_scores" << std::endl;
     
     // Synchronize to ensure GPU has finished computing router scores before copying to host
-    std::cerr << "[MOE_ROUTER DEBUG] Before stream synchronize" << std::endl;
     cudaStreamSynchronize(cs(st_));
-    std::cerr << "[MOE_ROUTER DEBUG] After stream synchronize" << std::endl;
     
-    std::cerr << "[MOE_ROUTER DEBUG] Before copy2: rl_=" << (void*)rl_ 
-              << ", h_rl_=" << (void*)h_rl_ 
-              << ", xn_=" << (void*)xn_ 
-              << ", h_x_=" << (void*)h_x_ << std::endl;
     copy2(rl_, h_rl_, n * n_expert_, xn_, h_x_, n * n_embd_, st_);
-    std::cerr << "[MOE_ROUTER DEBUG] After copy2" << std::endl;
 }
 
 // The routed experts of tokens that come a few at a time.  moe_router() is on its way, with ev_ behind it.  True
@@ -2254,17 +2222,12 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
     ck(cudaEventSynchronize((cudaEvent_t) ev_), "router");
     stats_.route_wait_ms += ms_since(t0);
 
-    std::cerr << "[MOE_DEBUG] About to access clamp_exp_[" << il << "], size=" << clamp_exp_.size() << std::endl;
     const float limit = clamp_exp_[(size_t) il];
-    std::cerr << "[MOE_DEBUG] Got limit value: " << limit << std::endl;
     const size_t xq_row = kernels::native_q8_1_bytes(n_embd_);
-    std::cerr << "[MOE_DEBUG] xq_row=" << xq_row << std::endl;
     bool any_host = false;
     // A window's tokens together: the CPU reads an expert that several of them chose once.
-    std::cerr << "[MOE_DEBUG] Starting loop: n=" << n << ", kCpuRows=" << kCpuRows << std::endl;
     for (int at = 0; at < n; at += kCpuRows) {
         const int m = std::min(kCpuRows, n - at);
-        std::cerr << "[MOE_DEBUG] Loop iteration: at=" << at << ", m=" << m << std::endl;
         struct Cached {
             const uint8_t* slot;
             float w;
@@ -2275,21 +2238,15 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         int32_t host_e[kCpuRows * kMaxUsed], host_k[kCpuRows * kMaxUsed];   // a host entry's expert and its place
         int n_host = 0, n_cached = 0;
         for (int t = 0; t < m; ++t) {
-            std::cerr << "[MOE_DEBUG] Inner loop: t=" << t << std::endl;
             int ids[kMaxUsed];
             float w[kMaxUsed];
-            std::cerr << "[MOE_DEBUG] About to call route(), h_rl_ offset=" << ((size_t)(at + t) * n_expert_) << std::endl;
-            std::cerr << "[MOE_DEBUG] First few routing scores: ";
             for (int i = 0; i < 5 && i < n_expert_; ++i) {
                 std::cerr << h_rl_[(size_t)(at + t) * n_expert_ + i] << " ";
             }
             std::cerr << std::endl;
             route(il, h_rl_ + (size_t) (at + t) * n_expert_, tok_ ? tok_[at + t] : -1, ids, w, route_tmp_.data());
-            std::cerr << "[MOE_DEBUG] Returned from route(), n_used_=" << n_used_ << std::endl;
             for (int k = 0; k < n_used_; ++k) {
-                std::cerr << "[MOE_DEBUG] Processing expert k=" << k << ", ids[" << k << "]=" << ids[k] << std::endl;
                 const size_t e = (size_t) ids[k];
-                std::cerr << "[MOE_DEBUG] Expert index e=" << e << std::endl;
                 ++use_[(size_t) il * n_expert_ + e];
                 if (n_swap_ > 0) recent_[(size_t) il * n_expert_ + e] += 1.f;
                 if (const uint8_t* s = L.slot[e]) {
@@ -2482,15 +2439,11 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     float* w = (float*) (rel + 2 * n_expert_ + 2);
     int32_t* cb = (int32_t*) (w + cap);   // per class: the cached experts' first rows, in the order of the slots
     
-    std::cerr << "[MOE_DEBUG] Before router_scores" << std::endl;
     router_scores(L, n);
-    std::cerr << "[MOE_DEBUG] After router_scores" << std::endl;
     
     // Routed on the card, a batch hands the host its picks: the host took longer to route a batch of 1,024 tokens
     // than the card took for its experts.
-    std::cerr << "[MOE_DEBUG] Before route_card" << std::endl;
     const bool on_card = route_card(il, n, d_ids_, d_wts_);
-    std::cerr << "[MOE_DEBUG] After route_card: on_card=" << on_card << std::endl;
     if (on_card) {
         copy2(d_ids_, h_ids_, rr, d_wts_, w, rr, st_);
         if (spare) copy2(xn_, h_x_, n * n_embd_, nullptr, nullptr, 0, st_);
@@ -2681,9 +2634,6 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         stats_.batch_staged += rg - rc;
     }
 
-    std::cerr << "[MOE_DEBUG] Before MMQ operations: gt=" << L.gate_type << ", dt=" << L.d_type 
-              << ", rg=" << rg << ", rc=" << bounds[n_cached] << std::endl;
-    
     const float limit = clamp_exp_[(size_t) il];
     const int gt = (int) L.gate_type, dt = (int) L.d_type;
     const int64_t ff = n_ff_exp_, ff2 = 2 * ff;
@@ -2836,9 +2786,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         }
     }
     
-    std::cerr << "[MOE_DEBUG] Before moe_sum" << std::endl;
     moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
-    std::cerr << "[MOE_DEBUG] After moe_sum" << std::endl;
     
     if (n_cpu > 0) moe_add(n);
     if (ahead && holds >= 0) {
@@ -2879,7 +2827,6 @@ void* Engine::record(F&& work) {
     // The cudaMemcpy calls inside gr_read_qwen4 trigger flush_wait during capture, which is not allowed.
     // Long-term fix: implement proper GPU kernel for mean operation or restructure the code.
     // For now, just execute the work directly without recording.
-    std::cerr << "[RECORD_DEBUG] Graph recording disabled - executing work directly" << std::endl;
     work();
     return nullptr;  // Return nullptr to indicate no graph was recorded
     
@@ -2908,7 +2855,6 @@ void* Engine::record(F&& work) {
 
 // n tokens from pos() through every layer.  The sequence is not longer for it: the caller says by how much.
 void Engine::run(const int32_t* tokens, int n) {
-    std::cerr << "[RUN_DEBUG] Entering Engine::run() with n=" << n << std::endl;
     if (n < 1 || n > rows_) throw std::logic_error("eval takes 1 to max_rows() tokens");
     if (pos_ + n > opt_.max_context)
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
@@ -3097,7 +3043,6 @@ void Engine::run(const int32_t* tokens, int n) {
         whole = L.fixed && (!L.moe || L.card == 1);
     }
     if (whole) {
-        std::cerr << "[RUN_DEBUG] Taking 'whole' path (replay disabled for Qwen4)" << std::endl;
         // TODO: Disable graph replay entirely due to Qwen4 CPU mean computation causing flush_wait during capture
         // This is a temporary workaround. Long-term fix: implement GPU kernel for mean operation.
         bool use_replay = false;  // Temporarily disabled
@@ -3110,9 +3055,7 @@ void Engine::run(const int32_t* tokens, int n) {
             pass = record([&] {
                 for (int il = lo_; il < hi_; ++il) {
                     Layer& L = layers_[(size_t) il];
-                    std::cerr << "[RUN_DEBUG] About to call layer_head() for il=" << il << std::endl;
                     layer_head(L, il, n);
-                    std::cerr << "[RUN_DEBUG] Returned from layer_head() for il=" << il << std::endl;
                     if (!L.moe) continue;
                     moe_shared(L, il, n);
                     moe_card(L, il, n);
@@ -3135,39 +3078,24 @@ void Engine::run(const int32_t* tokens, int n) {
         }
         return;
     }
-    std::cerr << "[RUN_DEBUG] Taking non-'whole' path, starting layer loop" << std::endl;
     for (int il = lo_; il < hi_; ++il) {
         Layer& L = layers_[(size_t) il];
-        std::cerr << "[RUN_DEBUG] About to call up() for il=" << il << std::endl;
         up(il, n, (size_t) n - 1);
-        std::cerr << "[RUN_DEBUG] Returned from up() for il=" << il << std::endl;
         if (!L.moe) {
-            std::cerr << "[RUN_DEBUG] Layer " << il << " is not MoE, continuing" << std::endl;
             continue;
         }
-        std::cerr << "[RUN_DEBUG] Layer " << il << " is MoE, checking batched..." << std::endl;
         if (batched(L, n)) {
-            std::cerr << "[RUN_DEBUG] Calling moe_rows() for il=" << il << std::endl;
             moe_rows(L, il, n);
-            std::cerr << "[RUN_DEBUG] Returned from moe_rows() for il=" << il << std::endl;
         } else {
-            std::cerr << "[RUN_DEBUG] Not batched, checking on_card..." << std::endl;
             bool on_card_result = on_card(il, n, (size_t) n - 1);
-            std::cerr << "[RUN_DEBUG] on_card() returned: " << (on_card_result ? "true" : "false") << std::endl;
             if (!on_card_result) {
-                std::cerr << "[RUN_DEBUG] Calling moe() for il=" << il << std::endl;
                 bool moe_result = moe(L, il, n);
-                std::cerr << "[RUN_DEBUG] moe() returned: " << (moe_result ? "true" : "false") << std::endl;
                 if (moe_result) {
-                    std::cerr << "[RUN_DEBUG] Calling moe_add() for il=" << il << std::endl;
                     moe_add(n);
-                    std::cerr << "[RUN_DEBUG] Returned from moe_add() for il=" << il << std::endl;
                 }
             }
         }
-        std::cerr << "[RUN_DEBUG] Calling tail() for il=" << il << std::endl;
         tail(il, n, (size_t) n - 1);
-        std::cerr << "[RUN_DEBUG] Returned from tail() for il=" << il << std::endl;
     }
 }
 
@@ -3487,7 +3415,6 @@ void Engine::layer(int il, int n) {
 // the layer's state is what save_state() would find there, and it is copied before the next call changes it.
 bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                   const std::function<bool(int, int)>* turn) {
-    std::cerr << "[READ_DEBUG] Entering Engine::read() with n=" << n << std::endl;
     if (n < 1 || n > read_rows_) throw std::logic_error("read takes 1 to max_read() tokens");
     for (const Image& im : images_)
         if (im.at < pos_ + n && im.at + im.n > pos_)
@@ -3517,10 +3444,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         share = [&, to](int done, int of) { return (*asked)(lo_ * of + done * (to - lo_), n_layer_ * of); };
         return (const std::function<bool(int, int)>*) &share;
     };
-    std::cerr << "[READ_DEBUG] Checking path: n_calls=" << n_calls << ", mmq_=" << (mmq_ ? "true" : "false") 
-              << ", all_cached=" << (all_cached() ? "true" : "false") << ", n=" << n << ", stage_ahead=" << opt_.stage_ahead << std::endl;
+    
     if (n_calls == 1 || !mmq_ || all_cached() || n < opt_.stage_ahead) {
-        std::cerr << "[READ_DEBUG] Taking eval() path" << std::endl;
         turn = share_to(n_layer_);   // eval() takes the calls through the cards after this one
         // On several cards the next one takes a call on a thread of its own, while this one runs the call after
         // it.  Each card runs the calls as eval() does, in the same order.
@@ -3579,7 +3504,6 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
            "read");
         ck(cudaEventRecord((cudaEvent_t) ev_in_[c % 2], cs(rs_)), "read");
     };
-    std::cerr << "[READ_DEBUG] About to prepare calls: n_calls=" << n_calls << std::endl;
     for (int c = 0; c < n_calls; ++c) {
         const Call& call = calls_[(size_t) c];
         float* rows = host ? home(c) : h_r_;

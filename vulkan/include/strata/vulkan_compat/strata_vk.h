@@ -317,17 +317,17 @@ inline cudaError_t cudaMalloc(void** p, size_t bytes) {
     static bool debug_first_alloc = false;
     if (!debug_first_alloc && bytes > 1000000000) {  // Large allocation (>1GB)
         debug_first_alloc = true;
-        std::cerr << "[CUDA MALLOC DEBUG] Large allocation request: " << bytes << " bytes" << std::endl;
+        // Debug logging removed
     }
     
     STRATA_VK_TRY
     strata::vk::DevicePtr raw = strata::vk::Arena::instance().alloc(bytes);
     if (debug_first_alloc) {
-        std::cerr << "[CUDA MALLOC DEBUG]   Arena.alloc() returned DevicePtr: " << raw << std::endl;
+        // Debug logging removed
     }
     *p = strata_vk_compat::wrap(raw);
     if (debug_first_alloc) {
-        std::cerr << "[CUDA MALLOC DEBUG]   Wrapped to: " << *p << std::endl;
+        // Debug logging removed
     }
     return cudaSuccess;
     STRATA_VK_CATCH(cudaErrorMemoryAllocation)

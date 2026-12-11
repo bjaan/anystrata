@@ -730,6 +730,30 @@ add_custom_command(OUTPUT ${_iq3xxs_inc}
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spv.py ${_iq3xxs_spv} ${_iq3xxs_inc} mmvq_iq3_xxs
   DEPENDS ${_iq3xxs_spv})
 add_custom_target(mmvq_iq3_xxs.spv_h DEPENDS ${_iq3xxs_inc})
+# IQ2_XS (type 17) variant for Qwen4 - uses iq2xs_grid lookup table.
+set(_iq2xs_spv ${CMAKE_CURRENT_BINARY_DIR}/spv/mmvq_iq2_xs.spv)
+add_custom_command(OUTPUT ${_iq2xs_spv}
+  COMMAND ${CMAKE_COMMAND} -E env VK_GLSLC_MODE=${GLSLC_MODE} VK_GLSLC_TOOL=${GLSLC_TOOL}
+          ${VK_GLSLC} --target-env=vulkan1.3 -O ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/mmvq_iq2_xs.comp -o ${_iq2xs_spv}
+  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/mmvq_iq2_xs.comp ${VK_GLSLC}
+  COMMENT "vk-glslc(${GLSLC_MODE}) mmvq_iq2_xs.comp")
+set(_iq2xs_inc ${CMAKE_CURRENT_BINARY_DIR}/spv/mmvq_iq2_xs.spv.h)
+add_custom_command(OUTPUT ${_iq2xs_inc}
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spv.py ${_iq2xs_spv} ${_iq2xs_inc} mmvq_iq2_xs
+  DEPENDS ${_iq2xs_spv})
+add_custom_target(mmvq_iq2_xs.spv_h DEPENDS ${_iq2xs_inc})
+# IQ3_S (type 21) variant for Qwen4 - uses iq3s_grid lookup table.
+set(_iq3s_spv ${CMAKE_CURRENT_BINARY_DIR}/spv/mmvq_iq3_s.spv)
+add_custom_command(OUTPUT ${_iq3s_spv}
+  COMMAND ${CMAKE_COMMAND} -E env VK_GLSLC_MODE=${GLSLC_MODE} VK_GLSLC_TOOL=${GLSLC_TOOL}
+          ${VK_GLSLC} --target-env=vulkan1.3 -O ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/mmvq_iq3_s.comp -o ${_iq3s_spv}
+  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/mmvq_iq3_s.comp ${VK_GLSLC}
+  COMMENT "vk-glslc(${GLSLC_MODE}) mmvq_iq3_s.comp")
+set(_iq3s_inc ${CMAKE_CURRENT_BINARY_DIR}/spv/mmvq_iq3_s.spv.h)
+add_custom_command(OUTPUT ${_iq3s_inc}
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spv.py ${_iq3s_spv} ${_iq3s_inc} mmvq_iq3_s
+  DEPENDS ${_iq3s_spv})
+add_custom_target(mmvq_iq3_s.spv_h DEPENDS ${_iq3s_inc})
 # Task 2.12: the IQ4_XS (type 23) variant, same pattern (mmvq_iq4_xs.comp -> its own embedded
 # .spv.h; no grid table - IQ4_XS decodes nibbles through the inlined 16-entry kvalues_iq4nl).
 set(_iq4xs_spv ${CMAKE_CURRENT_BINARY_DIR}/spv/mmvq_iq4_xs.spv)
@@ -743,6 +767,19 @@ add_custom_command(OUTPUT ${_iq4xs_inc}
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spv.py ${_iq4xs_spv} ${_iq4xs_inc} mmvq_iq4_xs
   DEPENDS ${_iq4xs_spv})
 add_custom_target(mmvq_iq4_xs.spv_h DEPENDS ${_iq4xs_inc})
+# IQ1_M (type 29) variant - requires embedding the 2048-entry iq1s_grid_gpu lookup table.
+# This is a complex format with grid-based decoding and mixed integer/float operations.
+set(_iq1m_spv ${CMAKE_CURRENT_BINARY_DIR}/spv/mmvq_iq1_m.spv)
+add_custom_command(OUTPUT ${_iq1m_spv}
+  COMMAND ${CMAKE_COMMAND} -E env VK_GLSLC_MODE=${GLSLC_MODE} VK_GLSLC_TOOL=${GLSLC_TOOL}
+          ${VK_GLSLC} --target-env=vulkan1.3 -O ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/mmvq_iq1_m.comp -o ${_iq1m_spv}
+  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/mmvq_iq1_m.comp ${VK_GLSLC}
+  COMMENT "vk-glslc(${GLSLC_MODE}) mmvq_iq1_m.comp")
+set(_iq1m_inc ${CMAKE_CURRENT_BINARY_DIR}/spv/mmvq_iq1_m.spv.h)
+add_custom_command(OUTPUT ${_iq1m_inc}
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spv.py ${_iq1m_spv} ${_iq1m_inc} mmvq_iq1_m
+  DEPENDS ${_iq1m_spv})
+add_custom_target(mmvq_iq1_m.spv_h DEPENDS ${_iq1m_inc})
 # Task 2.13: the Q8_0 (type 8) variant, same pattern (mmvq_q8_0.comp -> its own embedded .spv.h;
 # 34-byte blocks, no grid table - pure dp4a over int8 qs with fp16 scales).
 set(_q80_spv ${CMAKE_CURRENT_BINARY_DIR}/spv/mmvq_q8_0.spv)
@@ -818,7 +855,7 @@ add_custom_command(OUTPUT ${_q20_inc}
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spv.py ${_q20_spv} ${_q20_inc} mmvq_q2_0
   DEPENDS ${_q20_spv} ${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spv.py)
 add_custom_target(mmvq_q2_0.spv_h DEPENDS ${_q20_inc})
-add_dependencies(strata_vk_kernel_native_mmvq mmvq_q5_k.spv_h mmvq_q6_k.spv_h mmvq_iq3_xxs.spv_h mmvq_iq4_xs.spv_h mmvq_q8_0.spv_h mmvq_iq2_s.spv_h mmvq_q4_k.spv_h mmvq_q2_k.spv_h mmvq_q3_k.spv_h mmvq_q2_0.spv_h mmvq_slots_iq2_xxs.spv_h mmvq_slots_q5_k.spv_h mmvq_slots_q6_k.spv_h mmvq_slots_q2_0.spv_h)
+add_dependencies(strata_vk_kernel_native_mmvq mmvq_q5_k.spv_h mmvq_q6_k.spv_h mmvq_iq3_xxs.spv_h mmvq_iq4_xs.spv_h mmvq_q8_0.spv_h mmvq_iq2_s.spv_h mmvq_q4_k.spv_h mmvq_q2_k.spv_h mmvq_q3_k.spv_h mmvq_q2_0.spv_h mmvq_iq1_m.spv_h mmvq_iq2_xs.spv_h mmvq_iq3_s.spv_h mmvq_slots_iq2_xxs.spv_h mmvq_slots_q5_k.spv_h mmvq_slots_q6_k.spv_h mmvq_slots_q2_0.spv_h)
 strata_vk_kernel(copy2 SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/poly/kernels LAUNCHER src/poly/kernels/copy2_vk.cpp)
 
 # Task 2.5: poly gdn_step — five CUDA kernels, one launcher lib. gdn_norm/gdn_out compile per dim

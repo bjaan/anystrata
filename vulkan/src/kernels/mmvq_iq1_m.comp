@@ -1,0 +1,183 @@
+// vulkan/src/kernels/mmvq_iq1_m.comp - native_mmvq for ggml_type 29 (IQ1_M).
+//
+// Exact transcription of vec_dot_iq1_m_q8_1 from src/kernels/cuda/iq_kernels.cu.
+// block_iq1_m is 56 bytes: NO d field! Just qs[32] + qh[16] + scales[8].
+// The scale (iq1m_scale_t) is packed into the scales uint16 array via bit manipulation.
+// Uses iq1s_grid_gpu (2048 entries) embedded in this shader.
+
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer W    { uint  v[]; } bw;   // IQ1_M blocks, 56 B each
+layout(std430, binding = 1) readonly buffer X    { uint  v[]; } bx;   // q8_1 columns, 36 B blocks
+layout(std430, binding = 2)           buffer Y    { float v[]; } by;   // ncols * n_out floats
+
+layout(push_constant) uniform PC { uint n_in; uint n_out; uint ncols; } pc;
+
+const float IQ1M_DELTA = 0.125;
+
+// Include the 2048-entry grid lookup table
+#include "iq1m_grid_data.glsl"
+
+// Read one byte from W at byte offset B
+uint wb(uint B) { return (bw.v[B >> 2u] >> (8u * (B & 3u))) & 0xFFu; }
+
+// Read uint16 at byte offset B  
+uint w16(uint B) { return wb(B) | (wb(B + 1u) << 8u); }
+
+// get_int_b4: reads 4 bytes as int32 from byte offset
+int get_int_b4(uint base, uint byte_offset) {
+    return int(wb(base + byte_offset) | (wb(base + byte_offset + 1u) << 8u) |
+               (wb(base + byte_offset + 2u) << 16u) | (wb(base + byte_offset + 3u) << 24u));
+}
+
+// ggml_cuda_dp4a: signed byte dot product of 4 pairs
+int dp4a(int a, int b, int c) {
+    for (uint i = 0u; i < 4u; ++i) {
+        int sa = int((uint(a) >> (8u * i)) & 0xFFu);
+        int sb = int((uint(b) >> (8u * i)) & 0xFFu);
+        if (sa >= 128) sa -= 256;
+        if (sb >= 128) sb -= 256;
+        c += sa * sb;
+    }
+    return c;
+}
+
+// Grid lookup: iq1s_grid_gpu[qs[l0/2] | ((qhl & 0x07) << 8)]
+uint get_grid_entry(uint qs_byte, uint qhl_bits) {
+    const uint index = (qs_byte & 0xFFu) | ((qhl_bits & 0x07u) << 8);
+    return iq1s_grid[index];
+}
+
+// Exact transcription of vec_dot_iq1_m_q8_1
+float iq1_m_dot(uint b0, uint xw, uint kbx, uint iqs) {
+    const uint blk = b0 + kbx * 56u;  // block_iq1_m is 56 bytes (NO d field!)
+
+    // qs at offset 0 (32 bytes), qh at offset 32 (16 bytes), scales at offset 48 (8 bytes)
+    const uint qs_base = blk;
+    const uint qh_base = blk + 32u;
+    const uint scales_base = blk + 48u;
+
+    // CUDA: get_int_b4(bq1->qs, iqs) reads 4 bytes from qs[iqs*4..iqs*4+3]
+    // But actually get_int_b4(x, i) = ((int*)x)[i], so it reads 4 bytes at byte offset i*4
+    // Wait - looking again: const int qs_packed = get_int_b4(bq1->qs, iqs);
+    // get_int_b4(void* x, int& i32) { return ((const int*) x)[i32]; }
+    // So this reads a 4-byte int at index iqs within the qs array (as ints).
+    // Since qs is uint8_t[32], reading as int gives us bytes [iqs*4 .. iqs*4+3].
+    // CUDA: get_int_b4(bq1->qs, iqs) reads 4 bytes at byte offset iqs*4 within qs.
+    // Our get_int_b4(base, byte_offset) takes a BYTE offset, so we pass iqs*4 directly.
+    const int qs_packed = get_int_b4(qs_base, iqs * 4u);
+
+    int sumi0 = 0, sumi1 = 0;
+    float sumf0 = 0.0, sumf1 = 0.0;
+
+    for (uint l0 = 0u; l0 < 8u; l0 += 2u) {
+        // Extract qs byte: qs[l0/2] from the packed int
+        const uint qs_byte = uint(uint(qs_packed) >> (8u * (l0 / 2u))) & 0xFFu;
+
+        // qhl: bq1->qh[2*iqs + l0/4] >> (4*((l0/2)%2))
+        const uint qh_idx = 2u * iqs + l0 / 4u;
+        const uint qh_byte = wb(qh_base + qh_idx);
+        const int qhl = int(qh_byte) >> (4 * int((l0 / 2u) % 2u));
+
+        // Grid lookup
+        const uint grid = get_grid_entry(qs_byte, uint(qhl) & 0x07u);
+        const int grid0 = int((grid >> 0u) & 0x0F0F0F0Fu);
+        const int grid1 = int((grid >> 4u) & 0x0F0F0F0Fu);
+
+        // q8_1 data: get_int_b4(bq8_1[iqs].qs, l0+0) and (l0+1)
+        // Each q8_1 block is 36 bytes = 9 words. qs starts at byte 4 (word 1).
+        const uint xb = xw + iqs * 9u;
+        const int u0 = get_int_b4(xb, 4u + l0);
+        const int u1 = get_int_b4(xb, 4u + l0 + 1u);
+
+        // Accumulate integer dot products
+        if (l0 / 4u == 0u) {
+            sumi0 = dp4a(grid0, u0, sumi0);
+            sumi0 = dp4a(grid1, u1, sumi0);
+        } else {
+            sumi1 = dp4a(grid0, u0, sumi1);
+            sumi1 = dp4a(grid1, u1, sumi1);
+        }
+
+        // Delta: -1.0 + IQ1M_DELTA - (qhl & 0x08) * (2.0*IQ1M_DELTA/0x08)
+        // CUDA multiplies by (qhl & 0x08) which is 0 or 8, NOT a boolean!
+        const float delta = -1.0 + IQ1M_DELTA - float(qhl & 0x08) * (2.0 * IQ1M_DELTA / 8.0);
+
+        // Floating point accumulation
+        int sumy = 0;
+        sumy = dp4a(u0, 0x01010101, sumy);
+        sumy = dp4a(u1, 0x01010101, sumy);
+
+        if (l0 / 4u == 0u) {
+            sumf0 += delta * float(sumy);
+        } else {
+            sumf1 += delta * float(sumy);
+        }
+    }
+
+    // Scale extraction from scales[] as uint16 array
+    // CUDA: sc = (uint16_t*)bq1->scales; (8 bytes = 4 uint16s)
+    // scale.u16 = (sc[0]>>12) | ((sc[1]>>8)&0x00F0) | ((sc[2]>>4)&0x0F00) | (sc[3]&0xF000);
+    const uint sc0 = w16(scales_base);       // scales[0..1] as uint16
+    const uint sc1 = w16(scales_base + 2u);  // scales[2..3] as uint16
+    const uint sc2 = w16(scales_base + 4u);  // scales[4..5] as uint16
+    const uint sc3 = w16(scales_base + 6u);  // scales[6..7] as uint16
+
+    // Pack the f16 scale from nibbles of the 4 uint16 values
+    // (sc[0]>>12) gives top 4 bits of sc0 -> bits 0-3
+    // ((sc[1]>>8)&0x00F0) gives bits 4-7  
+    // ((sc[2]>>4)&0x0F00) gives bits 8-11
+    // (sc[3]&0xF000) gives bits 12-15
+    const uint scale_u16 = (sc0 >> 12u) | ((sc1 >> 8u) & 0x00F0u) |
+                           ((sc2 >> 4u) & 0x0F00u) | (sc3 & 0xF000u);
+
+    // Convert to float via half-precision
+    const float d = unpackHalf2x16(scale_u16).x;
+
+    // q8_1 ds (low half of word 0 in the q8_1 block for this iqs)
+    const float d8 = unpackHalf2x16(bx.v[xw + iqs * 9u]).x;
+
+    // Sub-scale factors: tmp = sc[iqs/2] >> (6*(iqs%2))
+    // sc[iqs/2] is a uint16 from the scales array
+    const uint sub_sc = w16(scales_base + (iqs / 2u) * 2u);
+    const int tmp = int(sub_sc >> (6u * (iqs & 1u)));
+    const int sc0_factor = 2 * int((tmp >> 0u) & 0x07u) + 1;
+    const int sc1_factor = 2 * int((tmp >> 3u) & 0x07u) + 1;
+
+    // Final: d * ((sumi[0]+sumf[0])*sc0 + (sumi[1]+sumf[1])*sc1)
+    const float result_d = d * d8;
+    return result_d * (float(sumi0) * float(sc0_factor) + float(sumf0) * float(sc0_factor) +
+                       float(sumi1) * float(sc1_factor) + float(sumf1) * float(sc1_factor));
+}
+
+void main() {
+    const uint tid  = gl_GlobalInvocationID.x;
+    const uint lane = tid & 31u;
+    const uint row  = gl_WorkGroupID.x * 4u + ((tid & 127u) >> 5u);
+
+    if (row >= pc.n_out) return;
+
+    const uint nb = pc.n_in / 256u;
+    const uint b0 = row * nb * 56u;
+
+    for (uint c = 0u; c < pc.ncols; ++c) {
+        const uint xw = c * nb * 72u;
+        float s = 0.0;
+
+        for (uint kbx = 0u; kbx < nb; ++kbx) {
+            for (uint iqs = 0u; iqs < 8u; ++iqs) {
+                s += iq1_m_dot(b0, xw, kbx, iqs);
+            }
+        }
+
+        for (uint o = 16u; o > 0u; o >>= 1u)
+            s += subgroupShuffleXor(s, o);
+
+        if (lane == 0u)
+            by.v[c * pc.n_out + row] = s;
+    }
+}

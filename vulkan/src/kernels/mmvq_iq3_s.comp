@@ -1,0 +1,175 @@
+// vulkan/src/kernels/mmvq_iq3_s.comp - native_mmvq for ggml_type 21 (IQ3_S).
+//
+// Exact transcription of vec_dot_iq3_s_q8_1 from src/kernels/cuda/iq_kernels.cu.
+// block_iq3_s is 110 bytes: half d(2) + uint8 qs[64] + uint8 qh[8] + uint8 signs[32] + uint8 scales[4].
+// Uses iq3s_grid (512 entries) lookup table bound as storage buffer 3.
+
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer W    { uint  v[]; } bw;   // IQ3_S blocks, 110 B each
+layout(std430, binding = 1) readonly buffer X    { uint  v[]; } bx;   // q8_1 columns, 36 B blocks
+layout(std430, binding = 2)           buffer Y    { float v[]; } by;   // ncols * n_out floats
+layout(std430, binding = 3) readonly buffer Grid { uint  v[]; } bg;   // iq3s_grid: 512 entries
+
+layout(push_constant) uniform PC { uint n_in; uint n_out; uint ncols; } pc;
+
+// Read one byte from W at byte offset B (blocks are not 4-aligned)
+uint wb(uint B) { return (bw.v[B >> 2u] >> (8u * (B & 3u))) & 0xFFu; }
+
+// Read uint16 at byte offset B
+uint w16(uint B) { return wb(B) | (wb(B + 1u) << 8u); }
+
+// get_int_b2 equivalent: reads 4 bytes as two uint16 combined into uint32
+// CUDA: x16[2*i] << 0 | x16[2*i+1] << 16 where x16 = (uint16_t*)x
+// This reads bytes [base + i*4 .. base + i*4 + 3] as a packed uint32
+uint get_int_b2(uint base, uint i) {
+    return wb(base + i * 4u) | (wb(base + i * 4u + 1u) << 8u) |
+           (wb(base + i * 4u + 2u) << 16u) | (wb(base + i * 4u + 3u) << 24u);
+}
+
+// get_int_b4 equivalent: reads 4 bytes as int32 from byte offset
+int get_int_b4(uint base, uint byte_offset) {
+    return int(wb(base + byte_offset) | (wb(base + byte_offset + 1u) << 8u) |
+               (wb(base + byte_offset + 2u) << 16u) | (wb(base + byte_offset + 3u) << 24u));
+}
+
+// __vcmpne4: per-byte comparison != 0 -> 0xFF where true, 0x00 where false
+uint vcmpne4(uint a) {
+    uint r = 0u;
+    for (uint i = 0u; i < 4u; ++i) {
+        uint b = (a >> (8u * i)) & 0xFFu;
+        r |= (b != 0u ? 0xFFu : 0x00u) << (8u * i);
+    }
+    return r;
+}
+
+// __vsub4: per-byte subtraction with wraparound
+uint vsub4(uint a, uint b) {
+    uint r = 0u;
+    for (uint i = 0u; i < 4u; ++i) {
+        uint ai = (a >> (8u * i)) & 0xFFu;
+        uint bi = (b >> (8u * i)) & 0xFFu;
+        r |= ((ai - bi) & 0xFFu) << (8u * i);
+    }
+    return r;
+}
+
+// ggml_cuda_dp4a: signed byte dot product of 4 pairs
+int dp4a(int a, int b, int c) {
+    for (uint i = 0u; i < 4u; ++i) {
+        int sa = int((uint(a) >> (8u * i)) & 0xFFu);
+        int sb = int((uint(b) >> (8u * i)) & 0xFFu);
+        if (sa >= 128) sa -= 256;
+        if (sb >= 128) sb -= 256;
+        c += sa * sb;
+    }
+    return c;
+}
+
+// Exact transcription of vec_dot_iq3_s_q8_1
+float iq3_s_dot(uint b0, uint xw, uint kbx, uint iqs) {
+    const uint blk = b0 + kbx * 110u;
+
+    // d at offset 0 (half precision)
+    const float d = unpackHalf2x16(w16(blk)).x;
+
+    // qs: read 8 bytes starting at qs[iqs*2] via get_int_b2 pattern
+    // CUDA: make_int2(get_int_b2(bq3->qs, iqs+0), get_int_b2(bq3->qs, iqs+1))
+    // qs base = blk + 2
+    const uint qs_base = blk + 2u;
+    const uint qs_lo = get_int_b2(qs_base, iqs);       // bytes [iqs*4 .. iqs*4+3] of qs
+    const uint qs_hi = get_int_b2(qs_base, iqs + 1u);  // bytes [(iqs+1)*4 .. (iqs+1)*4+3]
+
+    // qh: single byte at qh[iqs/2], offset 66 in block
+    const uint qh = wb(blk + 66u + iqs / 2u);
+
+    // signs: get_int_b2(signs, iqs/2) reads 4 bytes
+    // signs base = blk + 74
+    const uint signs_packed = get_int_b2(blk + 74u, iqs / 2u);
+
+    int sumi = 0;
+
+    // Pack the 8 bytes into a single array for consecutive access.
+    // CUDA: qs[l0+0] and qs[l0+1] are consecutive bytes in the 8-byte array [qs_lo.b0..b3, qs_hi.b0..b3].
+    // l0=0,2 -> both from qs_lo; l0=4,6 -> both from qs_hi.
+    const uint qs_bytes[8] = uint[8](
+        qs_lo & 0xFFu, (qs_lo >> 8u) & 0xFFu, (qs_lo >> 16u) & 0xFFu, (qs_lo >> 24u) & 0xFFu,
+        qs_hi & 0xFFu, (qs_hi >> 8u) & 0xFFu, (qs_hi >> 16u) & 0xFFu, (qs_hi >> 24u) & 0xFFu
+    );
+
+    for (uint l0 = 0u; l0 < 8u; l0 += 2u) {
+        const uint qs_byte0 = qs_bytes[l0];
+        const uint qs_byte1 = qs_bytes[l0 + 1u];
+
+        // Grid lookup with qh bit extraction (different shifts for l0 vs l0+1)
+        // CUDA: iq3s_grid[qs[l0+0] | ((qh << (8-l0)) & 0x100)]
+        //        iq3s_grid[qs[l0+1] | ((qh << (7-l0)) & 0x100)]
+        const uint grid_idx0 = qs_byte0 | ((qh << (8u - l0)) & 0x100u);
+        const uint grid_idx1 = qs_byte1 | ((qh << (7u - l0)) & 0x100u);
+
+        const int grid_x = int(bg.v[grid_idx0]);
+        const int grid_y = int(bg.v[grid_idx1]);
+
+        // Signs extraction from signs_packed bytes
+        // CUDA: signs_packed_8[l0/2] gives the byte at position l0/2
+        const uint signs_byte = (signs_packed >> (8u * (l0 / 2u))) & 0xFFu;
+
+        const int signs0 = int(vcmpne4(((signs_byte & 0x03u) << 7u) | ((signs_byte & 0x0Cu) << 21u)));
+        const int signs1 = int(vcmpne4(((signs_byte & 0x30u) << 3u) | ((signs_byte & 0xC0u) << 17u)));
+
+        const int grid_l = int(vsub4(uint(grid_x) ^ uint(signs0), uint(signs0)));
+        const int grid_h = int(vsub4(uint(grid_y) ^ uint(signs1), uint(signs1)));
+
+        // q8_1 data: get_int_b4(bq8_1[iqs/2].qs, l0+0) and (l0+1)
+        // Each q8_1 block is 36 bytes = 9 words. qs starts at word 1 (byte 4).
+        const uint xb = xw + (iqs / 2u) * 9u;
+        const int u0 = get_int_b4(xb, 4u + l0);       // byte offset 4 + l0 within q8_1 block
+        const int u1 = get_int_b4(xb, 4u + l0 + 1u);  // byte offset 4 + l0 + 1
+
+        sumi = dp4a(grid_l, u0, sumi);
+        sumi = dp4a(grid_h, u1, sumi);
+    }
+
+    // Scale: bq3->scales[iqs/4] >> ((iqs<<1) & 0x04)) & 0x0F
+    // scales at offset 106 in block
+    const uint scale_byte = wb(blk + 106u + iqs / 4u);
+    sumi *= 1 + 2 * int((scale_byte >> ((iqs << 1u) & 0x04u)) & 0x0Fu);
+
+    // d from q8_1 block (low half of ds at word 0)
+    const float d8 = unpackHalf2x16(bx.v[xw + (iqs / 2u) * 9u]).x;
+
+    return d * d8 * float(sumi);
+}
+
+void main() {
+    const uint tid  = gl_GlobalInvocationID.x;
+    const uint lane = tid & 31u;
+    const uint row  = gl_WorkGroupID.x * 4u + ((tid & 127u) >> 5u);
+
+    if (row >= pc.n_out) return;
+
+    const uint nb = pc.n_in / 256u;   // superblocks per row
+    const uint b0 = row * nb * 110u;  // each block is 110 bytes
+
+    for (uint c = 0u; c < pc.ncols; ++c) {
+        const uint xw = c * nb * 72u;  // column c: nb*8 q8_1 blocks x 9 words each
+        float s = 0.0;
+
+        for (uint kbx = 0u; kbx < nb; ++kbx) {
+            for (uint iqs = 0u; iqs < 8u; ++iqs) {
+                s += iq3_s_dot(b0, xw, kbx, iqs);
+            }
+        }
+
+        // Warp reduction
+        for (uint o = 16u; o > 0u; o >>= 1u)
+            s += subgroupShuffleXor(s, o);
+
+        if (lane == 0u)
+            by.v[c * pc.n_out + row] = s;
+    }
+}

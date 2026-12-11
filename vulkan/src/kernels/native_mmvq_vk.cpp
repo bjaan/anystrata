@@ -30,6 +30,8 @@
 #include "strata/vulkan_runtime.hpp"
 #include "strata/vulkan_compat/strata_vk.h"
 #include "iq2xxs_grid_vk.h"
+#include "iq2xs_grid_vk.h"
+#include "iq3s_grid_vk.h"
 #include "iq3xxs_grid_vk.h"
 #include "iq2s_grid_vk.h"
 
@@ -60,6 +62,9 @@ namespace {
 #include "mmvq_q2_k.spv.h"          // mmvq_q2_k.comp (Task 2.17, type 10 Q2_K)
 #include "mmvq_q3_k.spv.h"          // mmvq_q3_k.comp (Task 2.18, type 11 Q3_K)
 #include "mmvq_q2_0.spv.h"          // mmvq_q2_0.comp (Hybrid, type 42 Q2_0)
+#include "mmvq_iq1_m.spv.h"         // mmvq_iq1_m.comp (type 29 IQ1_M for Qwen4)
+#include "mmvq_iq2_xs.spv.h"        // mmvq_iq2_xs.comp (type 17 IQ2_XS for Qwen4)
+#include "mmvq_iq3_s.spv.h"         // mmvq_iq3_s.comp (type 21 IQ3_S for Qwen4)
 
 constexpr int IQ_BLOCK_ELEMS = 256;
 using vk::kIq2xxsGrid;   // the grid table header (namespace strata::vk)
@@ -126,6 +131,28 @@ uint64_t grid_iq2s_buffer() {
     }();
     return p;
 }
+
+uint64_t grid_iq2xs_buffer() {
+    static const uint64_t p = [] {
+        const uint64_t g = vk::Arena::instance().alloc(sizeof(strata::vk::kIq2xsGrid));
+        vk::copy_h2d(reinterpret_cast<void*>(static_cast<std::uintptr_t>(g)), strata::vk::kIq2xsGrid,
+                     sizeof(strata::vk::kIq2xsGrid), nullptr);
+        vk::device_sync();
+        return g;
+    }();
+    return p;
+}
+
+uint64_t grid_iq3s_buffer() {
+    static const uint64_t p = [] {
+        const uint64_t g = vk::Arena::instance().alloc(sizeof(strata::vk::kIq3sGrid));
+        vk::copy_h2d(reinterpret_cast<void*>(static_cast<std::uintptr_t>(g)), strata::vk::kIq3sGrid,
+                     sizeof(strata::vk::kIq3sGrid), nullptr);
+        vk::device_sync();
+        return g;
+    }();
+    return p;
+}
 }  // namespace
 
 // ---- prefill-tuning measurement (STRATA_VK_TRACE_MMVQ_TIME=1): real GPU time per
@@ -187,8 +214,8 @@ MmvqClockDump g_mmvq_dump;
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
-    if (ggml_type != 16 && ggml_type != 18 && ggml_type != 23 && ggml_type != 22 && ggml_type != 13 && ggml_type != 14 &&
-        ggml_type != 8 && ggml_type != 12 && ggml_type != 10 && ggml_type != 11 && ggml_type != 42) {
+    if (ggml_type != 16 && ggml_type != 17 && ggml_type != 18 && ggml_type != 21 && ggml_type != 23 && ggml_type != 22 && ggml_type != 13 && ggml_type != 14 &&
+        ggml_type != 8 && ggml_type != 12 && ggml_type != 10 && ggml_type != 11 && ggml_type != 42 && ggml_type != 29) {
         // the CUDA wrapper would throw/exit here too — name the type instead (never compute with a
         // wrong decoder); shape is not validated for a type this port does not run.
         const std::string name = "strata::kernels::native_mmvq type " + std::to_string(ggml_type);
@@ -362,6 +389,42 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
         const uint64_t bufs[4]  = {strata_vk_compat::off(weights), strata_vk_compat::off(x_q8_1),
                                    strata_vk_compat::off(y), grid_iq2s_buffer()};
         const uint64_t sizes[4] = {w_sz, x_sz, y_sz, sizeof(kIq2sGrid)};
+        const uint32_t pc[3] = {(uint32_t)n_in, (uint32_t)n_out, (uint32_t)ncols};
+        vk::kernel_launch_sized_rw(k, (int)((n_out + 3) / 4), bufs, sizes, 4u, 4, pc);
+    } else if (ggml_type == 29) {  // IQ1_M: type 29 for Qwen4 - uses embedded grid table in shader
+        static const vk::Kernel k = vk::kernel_load(
+            "native_mmvq_iq1_m", mmvq_iq1_m_spv, mmvq_iq1_m_spv_len,
+            /*storage buffers*/ 3, /*push bytes*/ 12, /*workgroup*/ THREADS,
+            /*force 32-wide subgroups*/ true);
+        constexpr int IQ1M_BLOCK_BYTES = 56;  // block_iq1_m: qs[32] + qh[16] + scales[8] = 56 bytes
+        const uint64_t w_sz = uint64_t(n_out) * nb * IQ1M_BLOCK_BYTES;
+        const uint64_t bufs[3] = {strata_vk_compat::off(weights), strata_vk_compat::off(x_q8_1),
+                                  strata_vk_compat::off(y)};
+        const uint64_t sizes[3] = {w_sz, x_sz, y_sz};
+        const uint32_t pc[3] = {(uint32_t)n_in, (uint32_t)n_out, (uint32_t)ncols};
+        vk::kernel_launch_sized_rw(k, (int)((n_out + 3) / 4), bufs, sizes, 4u, 3, pc);
+    } else if (ggml_type == 17) {  // IQ2_XS: type 17 for Qwen4 - uses iq2xs_grid lookup table
+        static const vk::Kernel k = vk::kernel_load(
+            "native_mmvq_iq2_xs", mmvq_iq2_xs_spv, mmvq_iq2_xs_spv_len,
+            /*storage buffers*/ 4, /*push bytes*/ 12, /*workgroup*/ THREADS,
+            /*force 32-wide subgroups*/ true);
+        constexpr int IQ2XS_BLOCK_BYTES = 74;  // block_iq2_xs: half d + uint16 qs[32] + uint8 scales[8] = 74 bytes
+        const uint64_t w_sz = uint64_t(n_out) * nb * IQ2XS_BLOCK_BYTES;
+        const uint64_t bufs[4] = {strata_vk_compat::off(weights), strata_vk_compat::off(x_q8_1),
+                                  strata_vk_compat::off(y), grid_iq2xs_buffer()};
+        const uint64_t sizes[4] = {w_sz, x_sz, y_sz, sizeof(strata::vk::kIq2xsGrid)};
+        const uint32_t pc[3] = {(uint32_t)n_in, (uint32_t)n_out, (uint32_t)ncols};
+        vk::kernel_launch_sized_rw(k, (int)((n_out + 3) / 4), bufs, sizes, 4u, 4, pc);
+    } else if (ggml_type == 21) {  // IQ3_S: type 21 for Qwen4 - uses iq3s_grid lookup table
+        static const vk::Kernel k = vk::kernel_load(
+            "native_mmvq_iq3_s", mmvq_iq3_s_spv, mmvq_iq3_s_spv_len,
+            /*storage buffers*/ 4, /*push bytes*/ 12, /*workgroup*/ THREADS,
+            /*force 32-wide subgroups*/ true);
+        constexpr int IQ3S_BLOCK_BYTES = 110;  // block_iq3_s: half d(2) + qs[64] + qh[8] + signs[32] + scales[4] = 110 bytes
+        const uint64_t w_sz = uint64_t(n_out) * nb * IQ3S_BLOCK_BYTES;
+        const uint64_t bufs[4] = {strata_vk_compat::off(weights), strata_vk_compat::off(x_q8_1),
+                                  strata_vk_compat::off(y), grid_iq3s_buffer()};
+        const uint64_t sizes[4] = {w_sz, x_sz, y_sz, sizeof(strata::vk::kIq3sGrid)};
         const uint32_t pc[3] = {(uint32_t)n_in, (uint32_t)n_out, (uint32_t)ncols};
         vk::kernel_launch_sized_rw(k, (int)((n_out + 3) / 4), bufs, sizes, 4u, 4, pc);
     } else {  // ggml_type == 18 (IQ3_XXS): Fmt<18> = {qk 256, ipb 8, step 2} - same grid/launch as 16

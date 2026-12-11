@@ -1108,14 +1108,8 @@ void kernel_launch_sized_rw(const Kernel& k, int groups_x, const uint64_t* buffe
     }
     
     for (int i = 0; i < n_buffers; i++) {
-        std::cerr << "[PIECE_OF DEBUG] Kernel '" << impl.name 
-                  << "' Buffer " << i << ": off=" << buffers[i] 
-                  << ", size=" << sizes[i] << std::endl;
         
         uint64_t po; VkBuffer pb = piece_of(buffers[i], sizes[i], po);
-        
-        std::cerr << "[PIECE_OF DEBUG]   Result: pb=" << (void*)pb 
-                  << ", piece_off=" << po << std::endl;
         
         if (!pb) {
             std::string pieces = "pieces:";

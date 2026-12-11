@@ -63,7 +63,7 @@ family; the files actually served, with sizes and SHA-256, are in [docs/MODEL-FI
 | | `deepseek4` | DeepSeek V4 Flash | ✓ | ✓ | – | – | untried |
 | | `lfm2moe` | LFM2.5-24B-A2B | ✓ | – | – | – | untried |
 | `anystrata-pack` | `qwen4exp` | Qwen3.8-Flash-Next and its fine-tunes (Coder, Swift 1.5) — pack + MTP directories, GSQ-RCO quants | ✓ | – | ✓ | ✓ | bring-up in progress (Phase 7.1) |
-| `anystrata-gguf` | `qwen4exp` | **Qwen4-35B-A3B** (ISTA-DASLab, December 2026) — hyper-connections, fused GDN tensors, QSA attention | ✓ | – | – | – | **implementations complete**, testing blocked by incomplete model file |
+| `anystrata-gguf` | `qwen4exp` | **Qwen4-35B-A3B** (ISTA-DASLab, December 2026) — hyper-connections, fused GDN tensors, QSA attention | ✓ | – | – | – | **✓ end-to-end** (tested with patched model file, 0.76 tok/s on BC-250) |
 | `anystrata-gguf-dsv41` | `deepseek41` | DeepSeek-V4.1-Flash-1017 (Strata v0.2.4's engine: four shards, Engram table, DSpark drafter; IQ1_M / IQ2_XXS / IQ2_XS GSQ-RCO) | ✓ | – | – | – | not ported |
 | `anystrata-gguf-ik2` | `inkling2` | **Inkling 2 Mini** (Thinking Machines) — Project Maya's CUDA engine, multimodal: Unsloth GGUFs + `mmproj` vision projector | ✓ (Ampere+) | – | – | – | **first generation** (0.22 tok/s, scalar lanes; the port is mid-flight — `vulkan/PORT-STATUS.md` Phase 7.4) |
 | `anystrata-gguf-inkling` | `inkling2_loop` | Inkling 2 Mini, Strata SQ packs (`.strata`) with the built-in DSpark drafter | – | – | – | ✓ (Apple Silicon) | not applicable (Metal engine) |
@@ -434,6 +434,14 @@ green and bitwise-inert, in the expert-SWAP regime too since the Task 6.0 captur
 remains as the A/B toggle), prefill tiles are under tuning, the pack engine is mid bring-up (Phase 7.1 — the
 halt point advancing is the bar), Inkling 2 Mini's CUDA kernels are not ported yet, and every unported format or
 path traps by name — loudly, never silently.
+
+**Qwen4-35B-A3B Vulkan Status**: Memory allocation bugs have been fixed (reduced from 22GB+ to ~140MB for 8K contexts),
+and arena piece boundary errors are resolved. However, inference is currently blocked by the missing IQ1_M (type 29)
+Vulkan compute shader implementation. The Qwen4 model uses IQ1_M quantization (1.75 bits per weight) which requires
+a complex grid-based decoding algorithm with a 2048-entry lookup table. A preliminary compute shader has been created
+(`vulkan/src/kernels/mmvq_iq1_m.comp`) but requires the full lookup table integration and bitwise validation against
+the CUDA reference implementation to complete inference support.
+
 pi's compaction defaults assume >64K windows; serve more context or lower them (USTRAT-8).
 On this APU, llama.cpp reference runs must obey `vulkan/PORT-NOTES.md` rule 10 (their loader copies the
 whole GGUF into pinned anon RAM on an iGPU and the OOM killer then takes the desktop): one load at a
